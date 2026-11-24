@@ -4,7 +4,9 @@
 //!
 //! Each channel's target is simulated on a sub-row grid (`SUB_ROWS = 4` per active line)
 //! charged continuously in time by the held input pictures and read line by line, field by
-//! field, at each element's own read time (`read_time_s`). The beam has a vertical Gaussian
+//! field, at each element's own read time (`read_time_s`). The beam also scans `GUARD_FIELD_LINES`
+//! guard lines beyond the picture at the top and bottom of each field; they pass the camera's
+//! electronics and the system blanking then drops them, so the edge rows are read like any other. The beam has a vertical Gaussian
 //! profile across sub-rows and a horizontal Gaussian spot along the line signal, producing
 //! the continuous signal current in nA. That line signal then passes through the head
 //! amplifier (shot, feedback and rising FET noise, Butterworth band) and processing amplifier
@@ -14,9 +16,9 @@
 //! The stage is off by default and then costs nothing: the session does not even build it.
 
 use super::camera_processing::{CameraVideo, HeadAmplifier, Processing, VideoProcessor};
-use super::consts::{ACTIVE_H, ACTIVE_START, ACTIVE_W, FH, FRAME_RATE, FS_BB};
+use super::consts::{ACTIVE_H, ACTIVE_START, ACTIVE_W, FH, FIELD_FIRST_LINE, FRAME_RATE, FS_BB};
 use super::stripe::{optical_lowpass, target_light, StripeDecoder, STRIPE_WHITE_LIGHT};
-use super::video::{encode_from_rgb, row_to_line, Baseband, Frame};
+use super::video::{encode_from_rgb, Baseband, Frame};
 use crate::geometry::{
     black_shading_factor, displacement_deriv_x, displacement_ph, focus_factor, white_shading_factor,
     GeometrySpec, OpticsPlan, Registration, Shading, BLACK_SQUARE_PH, X_EDGE_PH,
@@ -33,6 +35,31 @@ use serde::{Deserialize, Serialize};
 /// Sub-rows per active frame row on each target, so the beam's vertical profile overlaps the
 /// other field's lines.
 pub const SUB_ROWS: usize = 4;
+
+/// Field lines the tube scans beyond the picture at the top and at the bottom of each field
+/// `[est]` (the handbook's "several", `docs/MEASUREMENTS_WANTED.md`).
+pub const GUARD_FIELD_LINES: usize = 4;
+/// Frame rows of guard lines at each edge: rows `-GUARD_ROWS..0` and `ACTIVE_H..ACTIVE_H + GUARD_ROWS`.
+pub const GUARD_ROWS: usize = 2 * GUARD_FIELD_LINES;
+/// Rows the beam reads in a frame: the guard lines above, the picture, the guard lines below.
+/// Scan row `e` is frame row `e - GUARD_ROWS`.
+pub const SCAN_ROWS: usize = ACTIVE_H + 2 * GUARD_ROWS;
+/// Whether the ACT flyback also runs before the guard lines. It does not: the first picture lines of
+/// an ACT tube see no flyback before them and bloom as on a plain gun (US 4,143,305), so the flyback
+/// pulse is taken to run on the picture lines only.
+const GUARD_ACT_FLYBACK: bool = false;
+
+/// Whether frame row `r` carries the ACT flyback before its pass.
+#[inline]
+fn act_flyback_row(r: isize) -> bool {
+    GUARD_ACT_FLYBACK || (0..ACTIVE_H as isize).contains(&r)
+}
+
+/// Sub-rows of target above the picture without geometry: the grid ends at the outermost guard
+/// line, since nothing that reaches a picture row reaches past the guard rows.
+const GUARD_SUB: usize = SUB_ROWS * GUARD_ROWS;
+/// Sub-rows of the target without geometry.
+const N_SUB: usize = SUB_ROWS * SCAN_ROWS;
 
 /// Dark scanning time before frame 0; exceeds 30 times the slowest dark settling constant.
 const DARK_SETTLE_S: f64 = 10.0;
@@ -86,30 +113,55 @@ pub fn sample_pitch_lines() -> f64 {
 /// `(x, y)` in PH from the picture centre of fractional sample `s` of active row `r`.
 #[inline]
 pub fn picture_position_ph(r: usize, s: f64) -> (f64, f64) {
+    scan_position_ph(r as isize, s)
+}
+
+/// `(x, y)` in PH from the picture centre of fractional sample `s` of frame row `r`, which lies
+/// outside the picture for a guard row.
+#[inline]
+pub fn scan_position_ph(r: isize, s: f64) -> (f64, f64) {
     (
         ((s + 0.5) / ACTIVE_W as f64 - 0.5) * TARGET_ASPECT,
         (r as f64 + 0.5) / ACTIVE_H as f64 - 0.5,
     )
 }
 
-/// Seconds from the session start at which the beam centre reads fractional sample `s` of active
+/// Frame line of frame row `r`. A guard row lies in the vertical blanking interval of its field:
+/// row `r` of field `r mod 2` is line `FIELD_FIRST_LINE[r mod 2] + floor(r / 2)`.
+#[inline]
+fn scan_row_line(r: isize) -> isize {
+    FIELD_FIRST_LINE[r.rem_euclid(2) as usize] as isize + r.div_euclid(2)
+}
+
+/// Frame row of scan row `e`.
+#[inline]
+fn scan_row(e: usize) -> isize {
+    e as isize - GUARD_ROWS as isize
+}
+
+/// Picture row whose scene a scan row sees: its own, or the nearest for a guard row.
+#[inline]
+fn picture_row(e: usize) -> usize {
+    scan_row(e).clamp(0, ACTIVE_H as isize - 1) as usize
+}
+
+/// Seconds from the session start at which the beam centre reads fractional sample `s` of frame
 /// row `r` in frame `n`.
 #[inline]
-fn read_time_s_f64(n: i64, r: usize, s: f64) -> f64 {
-    let (line, _) = row_to_line(r);
-    n as f64 / FRAME_RATE + line as f64 / FH + (ACTIVE_START as f64 + s) / FS_BB
+fn read_time_s_f64(n: i64, r: isize, s: f64) -> f64 {
+    n as f64 / FRAME_RATE + scan_row_line(r) as f64 / FH + (ACTIVE_START as f64 + s) / FS_BB
 }
 
 /// Seconds from the session start at which the beam centre reads sample `x` of active row `r`
 /// in frame `n`.
 pub fn read_time_s(n: i64, r: usize, x: usize) -> f64 {
-    read_time_s_f64(n, r, x as f64)
+    read_time_s_f64(n, r as isize, x as f64)
 }
 
-/// Seconds from the session start at which the ACT flyback runs before pass `r` in frame `n`.
-fn flyback_time_s(n: i64, r: usize) -> f64 {
-    let (line, _) = row_to_line(r);
-    n as f64 / FRAME_RATE + line as f64 / FH
+/// Seconds from the session start at which the ACT flyback runs before the pass of frame row `r`
+/// in frame `n`.
+fn flyback_time_s(n: i64, r: isize) -> f64 {
+    n as f64 / FRAME_RATE + scan_row_line(r) as f64 / FH
 }
 
 /// How the camera's tubes see colour (config `layout`: `three-tube`, `stripe`).
@@ -194,7 +246,7 @@ impl Default for CameraParams {
 }
 
 /// Precomputed vertical Gaussian beam shares `g(y_k - c_r) / S_k` and ACT flyback span for
-/// one active row `r`.
+/// one scan row.
 #[derive(Clone)]
 struct RowWeights {
     k_start: usize,
@@ -235,39 +287,36 @@ fn act_flyback_range_at(
     }
 }
 
-/// Sub-row range `|y_k - c_r| <= ACT_SPAN_PH * ACTIVE_H / 2` covered by row `r`'s ACT flyback.
-fn act_flyback_range(r: usize) -> std::ops::Range<usize> {
-    act_flyback_range_at(
-        r as f64 + 0.5,
-        0,
-        SUB_ROWS * ACTIVE_H,
-        ACT_SPAN_PH * ACTIVE_H as f64 / 2.0,
-    )
+/// Sub-row range `|y_k - c_r| <= ACT_SPAN_PH * ACTIVE_H / 2` covered by the ACT flyback of frame
+/// row `r` on the target without geometry.
+fn act_flyback_range(r: isize) -> std::ops::Range<usize> {
+    act_flyback_range_at(r as f64 + 0.5, GUARD_SUB, N_SUB, ACT_SPAN_PH * ACTIVE_H as f64 / 2.0)
 }
 
-/// Build the vertical beam shares for every active row, truncated at `3 * sigma_v` and
-/// normalised by `S_k` (the sum of `g` over every pass of a frame at sub-row `k`).
+/// Build the vertical beam shares for every scan row (guard rows included) on the target without
+/// geometry, truncated at `3 * sigma_v` and normalised by `S_k` (the sum of `g` over every pass of
+/// a frame at sub-row `k`).
 fn build_vertical_weights(sigma_v: f64) -> Vec<RowWeights> {
-    let n_sub = SUB_ROWS * ACTIVE_H;
     let cutoff = 3.0 * sigma_v;
-    let mut raw: Vec<(usize, Vec<f64>)> = Vec::with_capacity(ACTIVE_H);
-    let mut s_k = vec![0.0; n_sub];
-    for r in 0..ACTIVE_H {
-        let c_r = r as f64 + 0.5;
-        let k_min = (((c_r - cutoff) * SUB_ROWS as f64 - 0.5).ceil() as isize).max(0) as usize;
-        let k_max =
-            (((c_r + cutoff) * SUB_ROWS as f64 - 0.5).floor() as isize).min((n_sub - 1) as isize);
+    let pad = GUARD_SUB as isize;
+    let mut raw: Vec<(usize, Vec<f64>)> = Vec::with_capacity(SCAN_ROWS);
+    let mut s_k = vec![0.0; N_SUB];
+    for e in 0..SCAN_ROWS {
+        let c_r = scan_row(e) as f64 + 0.5;
+        let k_min = ((((c_r - cutoff) * SUB_ROWS as f64 - 0.5).ceil() as isize) + pad).max(0) as usize;
+        let k_max = ((((c_r + cutoff) * SUB_ROWS as f64 - 0.5).floor() as isize) + pad)
+            .min((N_SUB - 1) as isize);
         if k_max < k_min as isize {
             raw.push((0, Vec::new()));
             continue;
         }
         let k_max = k_max as usize;
         let mut gs = Vec::with_capacity(k_max - k_min + 1);
-        for k in k_min..=k_max {
-            let y_k = (k as f64 + 0.5) / SUB_ROWS as f64;
+        for ks in k_min..=k_max {
+            let y_k = ((ks as isize - pad) as f64 + 0.5) / SUB_ROWS as f64;
             let d = (y_k - c_r) / sigma_v;
             let g = (-0.5 * d * d).exp();
-            s_k[k] += g;
+            s_k[ks] += g;
             gs.push(g);
         }
         raw.push((k_min, gs));
@@ -278,7 +327,7 @@ fn build_vertical_weights(sigma_v: f64) -> Vec<RowWeights> {
             for (j, g) in gs.iter_mut().enumerate() {
                 *g /= s_k[k_start + j];
             }
-            RowWeights { k_start, shares: gs, fb_range: act_flyback_range(r) }
+            RowWeights { k_start, shares: gs, fb_range: act_flyback_range(scan_row(r)) }
         })
         .collect()
 }
@@ -446,7 +495,9 @@ fn build_geom_scan(ch_idx: usize, ch: &TubeChannel, geom: &GeometrySpec) -> Geom
     let pad_x = (max_dx * 1.25 * ACTIVE_W as f64 / TARGET_ASPECT).ceil() as usize
         + (4.0 * ch.sigma_h_s * FS_BB * max_f).ceil() as usize
         + 4;
-    let pad_y_lines = (max_dy * 1.25 * ACTIVE_H as f64).ceil() as usize
+    // the guard lines, then the unscanned border the deflection and the beam reach into
+    let pad_y_lines = GUARD_ROWS
+        + (max_dy * 1.25 * ACTIVE_H as f64).ceil() as usize
         + (3.0 * ch.sigma_v_lines * max_f).ceil() as usize
         + 2;
     let pad_y = pad_y_lines * SUB_ROWS;
@@ -460,12 +511,13 @@ fn build_geom_scan(ch_idx: usize, ch: &TubeChannel, geom: &GeometrySpec) -> Geom
             let j_signed = jx as isize - pad_x as isize;
             let x_target = ((j_signed as f64 + 0.5) / ACTIVE_W as f64 - 0.5) * TARGET_ASPECT;
             let mut s_k = vec![0.0f64; h_sub_tgt];
-            let mut spans = Vec::with_capacity(ACTIVE_H);
-            let mut shares = Vec::with_capacity(ACTIVE_H * 12);
-            for r in 0..ACTIVE_H {
+            let mut spans = Vec::with_capacity(SCAN_ROWS);
+            let mut shares = Vec::with_capacity(SCAN_ROWS * 12);
+            for e in 0..SCAN_ROWS {
+                let r = scan_row(e);
                 let y_r = (r as f64 + 0.5) / ACTIVE_H as f64 - 0.5;
                 let s_sample = solve_landing_sample(geom, ch_idx, y_r, x_target, j_signed as f64);
-                let (x_nom, _) = picture_position_ph(r, s_sample);
+                let (x_nom, _) = scan_position_ph(r, s_sample);
                 let (_, dy) = displacement_ph(geom, ch_idx, x_nom, y_r);
                 let f = focus_factor(geom.corner_focus[ch_idx], x_nom, y_r);
                 let c_rj = r as f64 + 0.5 + dy * ACTIVE_H as f64;
@@ -536,11 +588,11 @@ fn build_geom_scan(ch_idx: usize, ch: &TubeChannel, geom: &GeometrySpec) -> Geom
     GeomScan { pad_x, pad_y, w_tgt, h_sub_tgt, max_band, cols }
 }
 
-/// Evaluate the moving horizontal spot across active row `r` with deflection, scan speed gain and
+/// Evaluate the moving horizontal spot across frame row `r` with deflection, scan speed gain and
 /// corner focus on the padded target columns `raw`.
 fn convolve_horizontal_geom(
     raw: &[f64],
-    r: usize,
+    r: isize,
     pad_x: usize,
     ch_idx: usize,
     sigma_h_s: f64,
@@ -617,9 +669,9 @@ where
         }
         None => 1.0,
     };
-    let r_pic = (k as isize - pad_y as isize)
-        .div_euclid(SUB_ROWS as isize)
-        .clamp(0, (ACTIVE_H - 1) as isize) as usize;
+    // the scan row of the sub-row; the unscanned border of the geometry path takes the outermost
+    let r_pic = ((k as isize - pad_y as isize).div_euclid(SUB_ROWS as isize) + GUARD_ROWS as isize)
+        .clamp(0, (SCAN_ROWS - 1) as isize) as usize;
     let bias_na = ch.bias_na * shade;
     let plate_nas = ch.plate_nas;
 
@@ -892,7 +944,7 @@ fn prepare_column<F>(
     fb_range: std::ops::Range<usize>,
     s_sample: f64,
     frame: i64,
-    r: usize,
+    r: isize,
     x_pic: usize,
     pad_y: usize,
     black_shading: Option<(&Shading, f64)>,
@@ -912,7 +964,7 @@ where
     F: Fn(usize, usize, usize, f64) -> f64 + ?Sized,
 {
     let has_traps = !traps_col.is_empty();
-    if ch.act && beam_on {
+    if ch.act && beam_on && act_flyback_row(r) {
         let t_fb = flyback_time_s(frame, r);
         act_flyback_step(
             ch_idx,
@@ -1062,7 +1114,7 @@ fn scan_column<'a, F, P: PassLookup<'a>>(
     let p_h = sample_pitch_lines();
 
     let max_band = if beam_on && bending {
-        (0..ACTIVE_H).map(|r| passes.pass(r).1.len()).max().unwrap_or(0)
+        (0..SCAN_ROWS).map(|e| passes.pass(e).1.len()).max().unwrap_or(0)
     } else {
         0
     };
@@ -1071,12 +1123,13 @@ fn scan_column<'a, F, P: PassLookup<'a>>(
     let mut b_received = if beam_on && bending { vec![0.0; max_int] } else { Vec::new() };
     let mut landed_elem = if beam_on && bending { vec![0.0; max_int] } else { Vec::new() };
 
+    // scan row `e` belongs to field `e mod 2`, since `GUARD_ROWS` is even
     for field in 0..2 {
-        for r in (field..ACTIVE_H).step_by(2) {
-            let (band_start, shares, fb_range, s_sample) = passes.pass(r);
+        for e in (field..SCAN_ROWS).step_by(2) {
+            let (band_start, shares, fb_range, s_sample) = passes.pass(e);
             let band_len = shares.len();
             if band_len == 0 {
-                raw_col[r] = 0.0;
+                raw_col[e] = 0.0;
                 continue;
             }
             let band_end = band_start + band_len;
@@ -1090,7 +1143,7 @@ fn scan_column<'a, F, P: PassLookup<'a>>(
                 fb_range,
                 s_sample,
                 frame,
-                r,
+                scan_row(e),
                 x_pic,
                 pad_y,
                 black_shading,
@@ -1107,7 +1160,7 @@ fn scan_column<'a, F, P: PassLookup<'a>>(
                 beam_on,
             );
             if !beam_on {
-                raw_col[r] = 0.0;
+                raw_col[e] = 0.0;
                 continue;
             }
             let beam_frame_nas = i_b * frame_s;
@@ -1120,7 +1173,7 @@ fn scan_column<'a, F, P: PassLookup<'a>>(
                     landed_sum += before - after;
                     q_col[k] = after;
                 }
-                raw_col[r] = landed_sum / (SUB_ROWS as f64 * frame_s);
+                raw_col[e] = landed_sum / (SUB_ROWS as f64 * frame_s);
             } else {
                 let int_len = int_end - int_start;
                 b_received[..int_len].fill(0.0);
@@ -1165,7 +1218,7 @@ fn scan_column<'a, F, P: PassLookup<'a>>(
                         landed_sum += landed_elem[idx] * (b / b_e);
                     }
                 }
-                raw_col[r] = landed_sum / (SUB_ROWS as f64 * frame_s);
+                raw_col[e] = landed_sum / (SUB_ROWS as f64 * frame_s);
             }
         }
     }
@@ -1190,9 +1243,9 @@ fn scan_channel_row_by_row<F>(
     F: Fn(usize, usize, usize, f64) -> f64 + Sync + ?Sized,
 {
     let w_tgt = geom_scan.map_or(ACTIVE_W, |gs| gs.w_tgt);
-    let h_sub_tgt = geom_scan.map_or(SUB_ROWS * ACTIVE_H, |gs| gs.h_sub_tgt);
+    let h_sub_tgt = geom_scan.map_or(N_SUB, |gs| gs.h_sub_tgt);
     let pad_x = geom_scan.map_or(0, |gs| gs.pad_x);
-    let pad_y = geom_scan.map_or(0, |gs| gs.pad_y);
+    let pad_y = geom_scan.map_or(GUARD_SUB, |gs| gs.pad_y);
     let use_black = *shading != Shading::NONE && geom_scan.is_some();
 
     let frame_s = 1.0 / FRAME_RATE;
@@ -1217,13 +1270,13 @@ fn scan_channel_row_by_row<F>(
     let mut landed_elem: Vec<f64> = Vec::new();
 
     for field in 0..2 {
-        for r in (field..ACTIVE_H).step_by(2) {
+        for e in (field..SCAN_ROWS).step_by(2) {
             let (r_int_start, r_int_end, r_band_len) = match geom_scan {
                 None => {
-                    let rw = &weights[r];
+                    let rw = &weights[e];
                     let band_len = rw.shares.len();
                     if band_len == 0 {
-                        raw_all.par_chunks_mut(ACTIVE_H).for_each(|col| col[r] = 0.0);
+                        raw_all.par_chunks_mut(SCAN_ROWS).for_each(|col| col[e] = 0.0);
                         continue;
                     }
                     let int_start = rw.k_start.saturating_sub(pad);
@@ -1235,7 +1288,7 @@ fn scan_channel_row_by_row<F>(
                     let mut hi = 0usize;
                     let mut mb = 0usize;
                     for col in &gs.cols {
-                        let sp = &col.spans[r];
+                        let sp = &col.spans[e];
                         let len = sp.share_end - sp.share_start;
                         if len > 0 {
                             lo = lo.min(sp.k_start.saturating_sub(col_extra));
@@ -1244,7 +1297,7 @@ fn scan_channel_row_by_row<F>(
                         }
                     }
                     if mb == 0 {
-                        raw_all.par_chunks_mut(ACTIVE_H).for_each(|col| col[r] = 0.0);
+                        raw_all.par_chunks_mut(SCAN_ROWS).for_each(|col| col[e] = 0.0);
                         continue;
                     }
                     (lo, hi, mb)
@@ -1258,8 +1311,8 @@ fn scan_channel_row_by_row<F>(
                                trap_col: &mut [[f64; STATE_LEN]]|
              -> (f64, bool) {
                 let (k_start, shares, fb_range, s_sample) = match geom_scan {
-                    None => UniformPasses { weights, x: jx }.pass(r),
-                    Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(r),
+                    None => UniformPasses { weights, x: jx }.pass(e),
+                    Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(e),
                 };
                 let band_len = shares.len();
                 let c_int_start = k_start.saturating_sub(col_extra);
@@ -1278,7 +1331,7 @@ fn scan_channel_row_by_row<F>(
                     fb_range,
                     s_sample,
                     frame,
-                    r,
+                    scan_row(e),
                     x_pic,
                     pad_y,
                     black_shade,
@@ -1326,13 +1379,13 @@ fn scan_channel_row_by_row<F>(
             if !col_hot.iter().any(|&h| h) {
                 q_all
                     .par_chunks_mut(h_sub_tgt)
-                    .zip(raw_all.par_chunks_mut(ACTIVE_H))
+                    .zip(raw_all.par_chunks_mut(SCAN_ROWS))
                     .zip(i_b.par_iter())
                     .enumerate()
                     .for_each(|(jx, ((q_col, raw_col), &ib))| {
                         let (band_start, shares, _, _) = match geom_scan {
-                            None => UniformPasses { weights, x: jx }.pass(r),
-                            Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(r),
+                            None => UniformPasses { weights, x: jx }.pass(e),
+                            Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(e),
                         };
                         let beam_frame_nas = ib * frame_s;
                         let mut landed_sum = 0.0;
@@ -1343,7 +1396,7 @@ fn scan_channel_row_by_row<F>(
                             landed_sum += before - after;
                             q_col[k] = after;
                         }
-                        raw_col[r] = landed_sum / (SUB_ROWS as f64 * frame_s);
+                        raw_col[e] = landed_sum / (SUB_ROWS as f64 * frame_s);
                     });
                 continue;
             }
@@ -1357,8 +1410,8 @@ fn scan_channel_row_by_row<F>(
                     .enumerate()
                     .for_each(|(jx, cap_col)| {
                         let (band_start, shares, _, _) = match geom_scan {
-                            None => UniformPasses { weights, x: jx }.pass(r),
-                            Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(r),
+                            None => UniformPasses { weights, x: jx }.pass(e),
+                            Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(e),
                         };
                         let x_lo = jx.saturating_sub(dx_max);
                         let x_hi = (jx + dx_max).min(w_tgt - 1);
@@ -1390,8 +1443,8 @@ fn scan_channel_row_by_row<F>(
             b_received[..need].fill(0.0);
             for jx in 0..w_tgt {
                 let (_, shares, _, _) = match geom_scan {
-                    None => UniformPasses { weights, x: jx }.pass(r),
-                    Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(r),
+                    None => UniformPasses { weights, x: jx }.pass(e),
+                    Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(e),
                 };
                 let beam_frame_nas = i_b[jx] * frame_s;
                 let cap_col = &captors[jx * r_band_len..(jx + 1) * r_band_len];
@@ -1424,14 +1477,14 @@ fn scan_channel_row_by_row<F>(
             let b_ro = &b_received[..need];
             let land_ro = &landed_elem[..need];
             raw_all
-                .par_chunks_mut(ACTIVE_H)
+                .par_chunks_mut(SCAN_ROWS)
                 .zip(captors[..w_tgt * r_band_len].par_chunks(r_band_len))
                 .zip(i_b.par_iter())
                 .enumerate()
                 .for_each(|(jx, ((raw_col, cap_col), &ib))| {
                     let (_, shares, _, _) = match geom_scan {
-                        None => UniformPasses { weights, x: jx }.pass(r),
-                        Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(r),
+                        None => UniformPasses { weights, x: jx }.pass(e),
+                        Some(gs) => GeomColPasses { col: &gs.cols[jx] }.pass(e),
                     };
                     let beam_frame_nas = ib * frame_s;
                     let mut landed_sum = 0.0;
@@ -1444,7 +1497,7 @@ fn scan_channel_row_by_row<F>(
                             landed_sum += land_ro[idx] * (b / b_e);
                         }
                     }
-                    raw_col[r] = landed_sum / (SUB_ROWS as f64 * frame_s);
+                    raw_col[e] = landed_sum / (SUB_ROWS as f64 * frame_s);
                 });
         }
     }
@@ -1653,6 +1706,12 @@ fn idle_dark_column(
     }
 }
 
+/// Sub-row of the settled target without geometry that stands for sub-row `ks` of a geometry
+/// target whose picture starts `pad_y` sub-rows down: the same height, or the nearest end.
+fn settled_sub_row(ks: usize, pad_y: isize) -> usize {
+    (ks as isize - pad_y + GUARD_SUB as isize).clamp(0, N_SUB as isize - 1) as usize
+}
+
 fn reset_geom_charge_and_time(
     ch: &TubeChannel,
     gs: &GeomScan,
@@ -1661,7 +1720,6 @@ fn reset_geom_charge_and_time(
     charge_k: &mut [f64],
     last_t_k: &mut [f64],
 ) {
-    let n_sub = SUB_ROWS * ACTIVE_H;
     let h_sub_tgt = gs.h_sub_tgt;
     let pad_y = gs.pad_y as isize;
     let bend_pad = if ch.bending > 0.0 {
@@ -1675,13 +1733,13 @@ fn reset_geom_charge_and_time(
     for (jx, col) in gs.cols.iter().enumerate() {
         let off = jx * h_sub_tgt;
         for ks in 0..h_sub_tgt {
-            let k_pic = (ks as isize - pad_y).clamp(0, n_sub as isize - 1) as usize;
-            charge_k[off + ks] = settled_q[k_pic];
+            charge_k[off + ks] = settled_q[settled_sub_row(ks, pad_y)];
         }
         for field in 0..2 {
-            for r in (field..ACTIVE_H).step_by(2) {
-                let sp = &col.spans[r];
-                if ch.act {
+            for e in (field..SCAN_ROWS).step_by(2) {
+                let sp = &col.spans[e];
+                let r = scan_row(e);
+                if ch.act && act_flyback_row(r) {
                     let t_fb = flyback_time_s(f_prev, r);
                     for k in sp.fb_range.clone() {
                         last_t_k[off + k] = t_fb;
@@ -1729,12 +1787,11 @@ impl UniformColumn {
     /// Start at zero charge and scan the column dark until its state settles.
     pub fn new(ch: &TubeChannel) -> Self {
         let weights = build_vertical_weights(ch.sigma_v_lines);
-        let n_sub = SUB_ROWS * ACTIVE_H;
-        let mut charge = vec![0.0; n_sub];
-        let mut last_t = vec![-DARK_SETTLE_S; n_sub];
+        let mut charge = vec![0.0; N_SUB];
+        let mut last_t = vec![-DARK_SETTLE_S; N_SUB];
         let has_state = needs_element_state(ch);
-        let mut traps = if has_state { vec![[0.0; STATE_LEN]; n_sub] } else { Vec::new() };
-        let mut raw = vec![0.0; ACTIVE_H];
+        let mut traps = if has_state { vec![[0.0; STATE_LEN]; N_SUB] } else { Vec::new() };
+        let mut raw = vec![0.0; SCAN_ROWS];
         let dark = |_: usize, _: usize, _: usize, _: f64| 0.0;
         let settle_frames = (DARK_SETTLE_S * FRAME_RATE).ceil() as i64;
         for frame in -settle_frames..0 {
@@ -1744,8 +1801,8 @@ impl UniformColumn {
                 &UniformPasses { weights: &weights, x: ACTIVE_W / 2 },
                 frame,
                 ACTIVE_W / 2,
-                0,
-                n_sub,
+                GUARD_SUB,
+                N_SUB,
                 None,
                 &mut charge,
                 &mut last_t,
@@ -1765,7 +1822,7 @@ impl UniformColumn {
             traps,
             settled_charge,
             settled_last_t,
-            dark: raw,
+            dark: raw[GUARD_ROWS..GUARD_ROWS + ACTIVE_H].to_vec(),
             frame: 0,
             beam_on: true,
             held_steps: 0,
@@ -1781,8 +1838,9 @@ impl UniformColumn {
         self.beam_on = on;
     }
 
-    /// State of sub-row `k` (`0..SUB_ROWS * ACTIVE_H`) as last left by a read or idle.
+    /// State of picture sub-row `k` (`0..SUB_ROWS * ACTIVE_H`) as last left by a read or idle.
     pub fn element(&self, k: usize) -> ElementState {
+        let k = k + GUARD_SUB;
         let st = self.traps.get(k).copied().unwrap_or([0.0; STATE_LEN]);
         let mut traps_nas = [0.0; MAX_TRAPS];
         traps_nas.copy_from_slice(&st[..MAX_TRAPS]);
@@ -1809,7 +1867,7 @@ impl UniformColumn {
         let dt = n as f64 / FRAME_RATE;
         if self.beam_on {
             if !self.traps.is_empty() {
-                idle_slow_states_beam_on(&self.ch, dt, None, 0, 0.0, &mut self.traps);
+                idle_slow_states_beam_on(&self.ch, dt, None, GUARD_SUB, 0.0, &mut self.traps);
             }
             self.frame += n;
             let t_shift = self.frame as f64 / FRAME_RATE;
@@ -1822,7 +1880,7 @@ impl UniformColumn {
                 &self.ch,
                 dt,
                 None,
-                0,
+                GUARD_SUB,
                 0.0,
                 &mut self.charge,
                 &mut self.last_t,
@@ -1834,9 +1892,10 @@ impl UniformColumn {
 
     /// Read the next frame with photocurrent `photo(r, t)`, nA, the light of frame row `r`
     /// (each sub-row takes its row's light, as `CameraTube`), held within each field's interval.
+    /// Returns the picture rows; the guard lines are read and dropped.
     pub fn read_rows(&mut self, photo: &dyn Fn(usize, f64) -> f64) -> Vec<f64> {
-        let mut raw = vec![0.0; ACTIVE_H];
-        let current = |_: usize, r: usize, _: usize, t: f64| photo(r, t);
+        let mut raw = vec![0.0; SCAN_ROWS];
+        let current = |_: usize, e: usize, _: usize, t: f64| photo(picture_row(e), t);
         let steps_before = held_steps_now();
         scan_column(
             0,
@@ -1844,8 +1903,8 @@ impl UniformColumn {
             &UniformPasses { weights: &self.weights, x: ACTIVE_W / 2 },
             self.frame,
             ACTIVE_W / 2,
-            0,
-            SUB_ROWS * ACTIVE_H,
+            GUARD_SUB,
+            N_SUB,
             None,
             &mut self.charge,
             &mut self.last_t,
@@ -1856,6 +1915,8 @@ impl UniformColumn {
         );
         self.held_steps += held_steps_now() - steps_before;
         self.frame += 1;
+        raw.drain(..GUARD_ROWS);
+        raw.truncate(ACTIVE_H);
         raw
     }
 
@@ -1908,7 +1969,7 @@ fn scan_channel_dispatch<F>(
             q_all
                 .par_chunks_mut(h_sub_tgt)
                 .zip(t_all.par_chunks_mut(h_sub_tgt))
-                .zip(raw_all.par_chunks_mut(ACTIVE_H))
+                .zip(raw_all.par_chunks_mut(SCAN_ROWS))
                 .enumerate()
                 .for_each(|(jx, ((q_col, t_col), raw_col))| {
                     let j_signed = jx as isize - pad_x as isize;
@@ -1940,7 +2001,7 @@ fn scan_channel_dispatch<F>(
                 .par_chunks_mut(h_sub_tgt)
                 .zip(t_all.par_chunks_mut(h_sub_tgt))
                 .zip(traps_all.par_chunks_mut(h_sub_tgt))
-                .zip(raw_all.par_chunks_mut(ACTIVE_H))
+                .zip(raw_all.par_chunks_mut(SCAN_ROWS))
                 .enumerate()
                 .for_each(|(jx, (((q_col, t_col), trap_col), raw_col))| {
                     let j_signed = jx as isize - pad_x as isize;
@@ -1971,12 +2032,12 @@ fn scan_channel_dispatch<F>(
         return;
     }
 
-    let n_sub = SUB_ROWS * ACTIVE_H;
+    let n_sub = N_SUB;
     if traps_all.is_empty() {
         q_all
             .par_chunks_mut(n_sub)
             .zip(t_all.par_chunks_mut(n_sub))
-            .zip(raw_all.par_chunks_mut(ACTIVE_H))
+            .zip(raw_all.par_chunks_mut(SCAN_ROWS))
             .enumerate()
             .for_each(|(x, ((q_col, t_col), raw_col))| {
                 scan_column(
@@ -1985,7 +2046,7 @@ fn scan_channel_dispatch<F>(
                     &UniformPasses { weights: w_ch, x },
                     frame,
                     x,
-                    0,
+                    GUARD_SUB,
                     n_sub,
                     None,
                     q_col,
@@ -2001,7 +2062,7 @@ fn scan_channel_dispatch<F>(
             .par_chunks_mut(n_sub)
             .zip(t_all.par_chunks_mut(n_sub))
             .zip(traps_all.par_chunks_mut(n_sub))
-            .zip(raw_all.par_chunks_mut(ACTIVE_H))
+            .zip(raw_all.par_chunks_mut(SCAN_ROWS))
             .enumerate()
             .for_each(|(x, (((q_col, t_col), trap_col), raw_col))| {
                 scan_column(
@@ -2010,7 +2071,7 @@ fn scan_channel_dispatch<F>(
                     &UniformPasses { weights: w_ch, x },
                     frame,
                     x,
-                    0,
+                    GUARD_SUB,
                     n_sub,
                     None,
                     q_col,
@@ -2022,6 +2083,11 @@ fn scan_channel_dispatch<F>(
                 );
             });
     }
+}
+
+/// The picture rows of a map over every scan row.
+fn picture_part(scan: Vec<f64>) -> Vec<f64> {
+    scan[GUARD_ROWS * ACTIVE_W..(GUARD_ROWS + ACTIVE_H) * ACTIVE_W].to_vec()
 }
 
 /// Subtract dark current and scale slot `STRIPE_SLOT` to the decoder scale where white averages `STRIPE_WHITE_LIGHT`.
@@ -2128,10 +2194,10 @@ pub struct CameraTube {
     /// Dark-settled column charge and timestamps per channel, used to reset target after beam-on `idle`.
     settled_col_q: [Vec<f64>; 3],
     settled_col_t: [Vec<f64>; 3],
-    /// Pre-spot signal scratch per channel, column-major (`x * ACTIVE_H + r`).
+    /// Pre-spot signal scratch per channel, column-major over the scan rows (`x * SCAN_ROWS + e`).
     raw_cols: [Vec<f64>; 3],
     /// Held photocurrent map of the previous frame's field 1 (`ACTIVE_H x ACTIVE_W x 3` for
-    /// `ThreeTube`, `ACTIVE_H x ACTIVE_W` for `Stripe`), nA. Empty before the first `read`.
+    /// `ThreeTube`, `SCAN_ROWS x ACTIVE_W` for `Stripe`), nA. Empty before the first `read`.
     prev_f1_photo: Vec<f64>,
     frame: i64,
     beam_on: bool,
@@ -2141,6 +2207,10 @@ pub struct CameraTube {
     processor: VideoProcessor,
     alignment: Option<StripeAlignment>,
     decoder: Option<StripeDecoder>,
+    /// Signal currents of the last frame's guard rows, nA (top rows, then bottom rows).
+    guard_signal: Vec<[Vec<f32>; 3]>,
+    /// The last frame's guard rows after the processing amplifier, before the system blanking.
+    guard_video: Vec<[Vec<f32>; 3]>,
 }
 
 impl CameraTube {
@@ -2175,7 +2245,7 @@ impl CameraTube {
         let exposure = params.iris_stops.exp2();
         let linear_light: [f64; 256] =
             std::array::from_fn(|v| oetf_inverse(v as f64 / 255.0) * exposure);
-        let n_sub = SUB_ROWS * ACTIVE_H;
+        let n_sub = N_SUB;
 
         let (weights, horiz) = match params.layout {
             Layout::ThreeTube => (
@@ -2229,7 +2299,10 @@ impl CameraTube {
             let q_col = settled.charge;
             let t_col = settled.last_t;
             let tr_col = settled.traps;
-            let dark = settled.dark.iter().sum::<f64>() / ACTIVE_H as f64;
+            // black is set on the capped camera from the bulk of the waveform: the centre half of
+            // the picture rows
+            let centre = &settled.dark[ACTIVE_H / 4..3 * ACTIVE_H / 4];
+            let dark = centre.iter().sum::<f64>() / centre.len() as f64;
             match gs_opt {
                 None => {
                     *charge_k = vec![0.0; ACTIVE_W * n_sub];
@@ -2237,7 +2310,7 @@ impl CameraTube {
                     if !tr_col.is_empty() {
                         *traps_k = vec![[0.0; STATE_LEN]; ACTIVE_W * n_sub];
                     }
-                    *raw_k = vec![0.0; ACTIVE_W * ACTIVE_H];
+                    *raw_k = vec![0.0; ACTIVE_W * SCAN_ROWS];
                     for x in 0..ACTIVE_W {
                         let off = x * n_sub;
                         charge_k[off..off + n_sub].copy_from_slice(&q_col);
@@ -2261,13 +2334,11 @@ impl CameraTube {
                         for jx in 0..w_tgt {
                             let off = jx * h_sub_tgt;
                             for ks in 0..h_sub_tgt {
-                                let k_pic =
-                                    (ks as isize - pad_y).clamp(0, n_sub as isize - 1) as usize;
-                                traps_k[off + ks] = tr_col[k_pic];
+                                traps_k[off + ks] = tr_col[settled_sub_row(ks, pad_y)];
                             }
                         }
                     }
-                    *raw_k = vec![0.0; w_tgt * ACTIVE_H];
+                    *raw_k = vec![0.0; w_tgt * SCAN_ROWS];
                     reset_geom_charge_and_time(ch, gs, 0, &q_col, charge_k, last_t_k);
                 }
             }
@@ -2347,6 +2418,8 @@ impl CameraTube {
             processor,
             alignment: None,
             decoder: None,
+            guard_signal: Vec::new(),
+            guard_video: Vec::new(),
         };
 
         let flare_reading = if spec.corrections.flare && cam.optics.is_some() {
@@ -2408,7 +2481,7 @@ impl CameraTube {
             }
         }
         if self.layout == Layout::Stripe {
-            let mono = self.stripe_photo_from_planes(planes);
+            let mono = picture_part(self.stripe_photo_from_planes(planes));
             let r = ACTIVE_H / 2;
             let cx = ACTIVE_W / 2;
             let mean: f64 = ((cx - 1)..=(cx + 1)).map(|x| mono[r * ACTIVE_W + x]).sum::<f64>() / 3.0;
@@ -2478,7 +2551,7 @@ impl CameraTube {
             Layout::ThreeTube => &[0, 1, 2],
             Layout::Stripe => &[STRIPE_SLOT],
         };
-        let n_sub = SUB_ROWS * ACTIVE_H;
+        let n_sub = N_SUB;
         let shading = &self.geom.black_shading;
         let use_black = *shading != Shading::NONE;
 
@@ -2497,7 +2570,7 @@ impl CameraTube {
                             self.traps[slot]
                                 .par_chunks_mut(n_sub)
                                 .for_each(|state_col| {
-                                    idle_slow_states_beam_on(ch, dt, None, 0, 0.0, state_col);
+                                    idle_slow_states_beam_on(ch, dt, None, GUARD_SUB, 0.0, state_col);
                                 });
                         }
                         self.charge[slot]
@@ -2552,7 +2625,7 @@ impl CameraTube {
                                 .par_chunks_mut(n_sub)
                                 .zip(self.last_t[slot].par_chunks_mut(n_sub))
                                 .for_each(|(q_col, t_col)| {
-                                    idle_dark_column(ch, dt, None, 0, 0.0, q_col, t_col, &mut []);
+                                    idle_dark_column(ch, dt, None, GUARD_SUB, 0.0, q_col, t_col, &mut []);
                                 });
                         } else {
                             self.charge[slot]
@@ -2561,7 +2634,7 @@ impl CameraTube {
                                 .zip(self.traps[slot].par_chunks_mut(n_sub))
                                 .for_each(|((q_col, t_col), state_col)| {
                                     idle_dark_column(
-                                        ch, dt, None, 0, 0.0, q_col, t_col, state_col,
+                                        ch, dt, None, GUARD_SUB, 0.0, q_col, t_col, state_col,
                                     );
                                 });
                         }
@@ -2643,7 +2716,7 @@ impl CameraTube {
     /// and transfer. What `read` integrates for a picture held over a field.
     pub fn photo_currents(&self, f: &Frame) -> Vec<f64> {
         if self.layout == Layout::Stripe {
-            let mono = self.stripe_frame_photo(f);
+            let mono = picture_part(self.stripe_frame_scan(f));
             let mut out = vec![0.0; ACTIVE_W * ACTIVE_H * 3];
             for (i, &p) in mono.iter().enumerate() {
                 out[i * 3 + STRIPE_SLOT] = p;
@@ -2661,7 +2734,7 @@ impl CameraTube {
         &mut self,
         photo: &(dyn Fn(usize, usize, usize, f64) -> f64 + Sync),
     ) -> TargetSignal {
-        self.read_currents_impl(photo)
+        self.read_currents_impl(&|ch, e, x, t| photo(ch, picture_row(e), x, t))
     }
 
     fn read_currents_impl<F>(&mut self, photo: &F) -> TargetSignal
@@ -2696,20 +2769,20 @@ impl CameraTube {
             let (radius, ref kernel) = horiz[STRIPE_SLOT];
             let raw_ch = &raw_cols[STRIPE_SLOT];
             let w_tgt = gs_opt.map_or(ACTIVE_W, |g| g.w_tgt);
-            let rows: Vec<[Vec<f32>; 3]> = (0..ACTIVE_H)
+            let rows: Vec<[Vec<f32>; 3]> = (0..SCAN_ROWS)
                 .into_par_iter()
                 .map_init(
                     || vec![0.0; w_tgt],
-                    |scratch, r| {
+                    |scratch, e| {
                         let mut out = vec![0.0f32; ACTIVE_W];
                         if beam_on {
                             for x in 0..w_tgt {
-                                scratch[x] = raw_ch[x * ACTIVE_H + r];
+                                scratch[x] = raw_ch[x * SCAN_ROWS + e];
                             }
                             match gs_opt {
                                 Some(gs) => convolve_horizontal_geom(
                                     scratch,
-                                    r,
+                                    scan_row(e),
                                     gs.pad_x,
                                     STRIPE_SLOT,
                                     channels[STRIPE_SLOT].sigma_h_s,
@@ -2726,7 +2799,7 @@ impl CameraTube {
                 )
                 .collect();
             self.frame += 1;
-            return TargetSignal { rows };
+            return self.split_guard(rows);
         }
 
         self.charge
@@ -2757,11 +2830,11 @@ impl CameraTube {
             .map(|o| o.as_ref().map_or(ACTIVE_W, |g| g.w_tgt))
             .max()
             .unwrap_or(ACTIVE_W);
-        let rows: Vec<[Vec<f32>; 3]> = (0..ACTIVE_H)
+        let rows: Vec<[Vec<f32>; 3]> = (0..SCAN_ROWS)
             .into_par_iter()
             .map_init(
                 || vec![0.0; scratch_len],
-                |scratch, r| {
+                |scratch, e| {
                     std::array::from_fn(|ch| {
                         let mut out = vec![0.0f32; ACTIVE_W];
                         if !beam_on {
@@ -2772,11 +2845,11 @@ impl CameraTube {
                             Some(gs) => {
                                 let w_tgt = gs.w_tgt;
                                 for x in 0..w_tgt {
-                                    scratch[x] = raw_ch[x * ACTIVE_H + r];
+                                    scratch[x] = raw_ch[x * SCAN_ROWS + e];
                                 }
                                 convolve_horizontal_geom(
                                     &scratch[..w_tgt],
-                                    r,
+                                    scan_row(e),
                                     gs.pad_x,
                                     ch,
                                     channels[ch].sigma_h_s,
@@ -2786,7 +2859,7 @@ impl CameraTube {
                             }
                             None => {
                                 for x in 0..ACTIVE_W {
-                                    scratch[x] = raw_ch[x * ACTIVE_H + r];
+                                    scratch[x] = raw_ch[x * SCAN_ROWS + e];
                                 }
                                 let (radius, ref kernel) = horiz[ch];
                                 convolve_horizontal(&scratch[..ACTIVE_W], radius, kernel, &mut out);
@@ -2799,6 +2872,16 @@ impl CameraTube {
             .collect();
 
         self.frame += 1;
+        self.split_guard(rows)
+    }
+
+    /// Keep the guard rows of a frame read over every scan row for the electronics (top rows, then
+    /// bottom rows) and return the picture rows.
+    fn split_guard(&mut self, mut rows: Vec<[Vec<f32>; 3]>) -> TargetSignal {
+        let bottom = rows.split_off(GUARD_ROWS + ACTIVE_H);
+        let mut guard: Vec<[Vec<f32>; 3]> = rows.drain(..GUARD_ROWS).collect();
+        guard.extend(bottom);
+        self.guard_signal = guard;
         TargetSignal { rows }
     }
 
@@ -2896,70 +2979,101 @@ impl CameraTube {
     }
 
     /// Apply scene veil, optical low-pass, stripe filter, halation, white shading and transfer.
+    /// Stripe photocurrents over every scan row (`SCAN_ROWS x ACTIVE_W`, nA) from linear-light
+    /// planes. The stripe filter covers the target beyond the picture, so a guard row takes the
+    /// nearest picture row's light, its halation included, through the filter at its own row.
     fn stripe_photo_from_planes(&self, mut rgb_planes: [Vec<f64>; 3]) -> Vec<f64> {
         if let Some(ref optics) = self.optics {
             for plane in &mut rgb_planes {
                 optics.apply_veil_one(STRIPE_SLOT, plane, ACTIVE_W, ACTIVE_H);
             }
         }
+        let lowpass = |r: usize| -> [Vec<f64>; 3] {
+            let off = r * ACTIVE_W;
+            std::array::from_fn(|c| optical_lowpass(&rgb_planes[c][off..off + ACTIVE_W]))
+        };
         let mut target_l = vec![0.0; ACTIVE_W * ACTIVE_H];
         target_l
             .par_chunks_mut(ACTIVE_W)
             .enumerate()
             .for_each(|(r, dst)| {
-                let off = r * ACTIVE_W;
-                let lp: [Vec<f64>; 3] = std::array::from_fn(|c| {
-                    optical_lowpass(&rgb_planes[c][off..off + ACTIVE_W])
-                });
+                let lp = lowpass(r);
                 for x in 0..ACTIVE_W {
                     dst[x] = target_light(r, x, [lp[0][x], lp[1][x], lp[2][x]]) / STRIPE_WHITE_LIGHT;
                 }
             });
+        let edge_rows = [0, ACTIVE_H - 1];
+        let edge_lp = edge_rows.map(lowpass);
+        let mut edge_halo = [vec![0.0; ACTIVE_W], vec![0.0; ACTIVE_W]];
         if let Some(ref optics) = self.optics {
+            let before = edge_rows.map(|r| target_l[r * ACTIVE_W..(r + 1) * ACTIVE_W].to_vec());
             optics.apply_halation_one(STRIPE_SLOT, &mut target_l, ACTIVE_W, ACTIVE_H);
+            for (i, &r) in edge_rows.iter().enumerate() {
+                for x in 0..ACTIVE_W {
+                    edge_halo[i][x] = target_l[r * ACTIVE_W + x] - before[i][x];
+                }
+            }
+        }
+        let mut scan_l = vec![0.0; ACTIVE_W * SCAN_ROWS];
+        for e in 0..SCAN_ROWS {
+            let dst = &mut scan_l[e * ACTIVE_W..(e + 1) * ACTIVE_W];
+            let r = scan_row(e);
+            if (0..ACTIVE_H as isize).contains(&r) {
+                dst.copy_from_slice(&target_l[r as usize * ACTIVE_W..(r as usize + 1) * ACTIVE_W]);
+                continue;
+            }
+            let i = usize::from(r >= 0);
+            let lp = &edge_lp[i];
+            // the filter's phase repeats every eight rows
+            let r_filter = r.rem_euclid(8) as usize;
+            for x in 0..ACTIVE_W {
+                dst[x] = target_light(r_filter, x, [lp[0][x], lp[1][x], lp[2][x]]) / STRIPE_WHITE_LIGHT
+                    + edge_halo[i][x];
+            }
         }
         let ch = &self.channels[STRIPE_SLOT];
         let fall = self.geom.white_fall[STRIPE_SLOT];
         let has_white = self.has_white_shading && fall != 0.0;
-        target_l
+        scan_l
             .par_chunks_mut(ACTIVE_W)
             .enumerate()
-            .for_each(|(r, row)| {
+            .for_each(|(e, row)| {
                 for (x, v) in row.iter_mut().enumerate() {
                     let mut l = *v;
                     if has_white {
-                        let (px, py) = picture_position_ph(r, x as f64);
+                        let (px, py) = scan_position_ph(scan_row(e), x as f64);
                         l *= white_shading_factor(fall, px, py);
                     }
                     *v = photo_current(ch, l);
                 }
             });
-        target_l
+        scan_l
     }
 
-    /// Convert an RGB frame into per-element photocurrents (nA) through the optical low-pass and stripe filter.
-    fn stripe_frame_photo(&self, frame: &Frame) -> Vec<f64> {
+    /// Convert an RGB frame into stripe photocurrents over every scan row (nA) through the optical
+    /// low-pass and stripe filter.
+    fn stripe_frame_scan(&self, frame: &Frame) -> Vec<f64> {
         let expected = ACTIVE_W * ACTIVE_H * 3;
         assert_eq!(frame.rgb.len(), expected, "the camera stage takes frames of the engine's active size");
         if self.optics.is_none() && !self.has_white_shading {
-            let mut out = vec![0.0; ACTIVE_W * ACTIVE_H];
+            let mut out = vec![0.0; ACTIVE_W * SCAN_ROWS];
             let linear = &self.linear_light;
             let ch = &self.channels[STRIPE_SLOT];
             let row_rgb_len = ACTIVE_W * 3;
-            out.par_chunks_mut(ACTIVE_W)
-                .zip(frame.rgb.par_chunks(row_rgb_len))
-                .enumerate()
-                .for_each(|(r, (dst, src))| {
-                    let lp: [Vec<f64>; 3] = std::array::from_fn(|c| {
-                        let row: Vec<f64> =
-                            (0..ACTIVE_W).map(|x| linear[src[x * 3 + c] as usize]).collect();
-                        optical_lowpass(&row)
-                    });
-                    for x in 0..ACTIVE_W {
-                        let light = target_light(r, x, [lp[0][x], lp[1][x], lp[2][x]]);
-                        dst[x] = photo_current(ch, light / STRIPE_WHITE_LIGHT);
-                    }
+            out.par_chunks_mut(ACTIVE_W).enumerate().for_each(|(e, dst)| {
+                let src = &frame.rgb[picture_row(e) * row_rgb_len..(picture_row(e) + 1) * row_rgb_len];
+                let lp: [Vec<f64>; 3] = std::array::from_fn(|c| {
+                    let row: Vec<f64> = (0..ACTIVE_W).map(|x| linear[src[x * 3 + c] as usize]).collect();
+                    optical_lowpass(&row)
                 });
+                // a picture row is filtered at its own row, a guard row at its own phase
+                let r = scan_row(e);
+                let r_filter = if r >= 0 && r < ACTIVE_H as isize { r as usize } else { r.rem_euclid(8) as usize };
+                for x in 0..ACTIVE_W {
+                    let light = target_light(r_filter, x, [lp[0][x], lp[1][x], lp[2][x]]);
+                    dst[x] = photo_current(ch, light / STRIPE_WHITE_LIGHT);
+                }
+            });
             return out;
         }
         let n_px = ACTIVE_W * ACTIVE_H;
@@ -2979,12 +3093,12 @@ impl CameraTube {
         let t_f0 = self.frame as f64 / FRAME_RATE;
         let t_f1 = (self.frame as f64 + 0.5) / FRAME_RATE;
         if self.layout == Layout::Stripe {
-            let cur_f0 = self.stripe_frame_photo(f0);
-            let cur_f1 = if std::ptr::eq(f0, f1) { None } else { Some(self.stripe_frame_photo(f1)) };
+            let cur_f0 = self.stripe_frame_scan(f0);
+            let cur_f1 = if std::ptr::eq(f0, f1) { None } else { Some(self.stripe_frame_scan(f1)) };
             let f1_ref: &[f64] = cur_f1.as_deref().unwrap_or(&cur_f0);
             let prev_f1 = std::mem::take(&mut self.prev_f1_photo);
-            let sig = self.read_currents_impl(&|_ch, r, x, t| {
-                let idx = r * ACTIVE_W + x;
+            let sig = self.read_currents_impl(&|_ch, e, x, t| {
+                let idx = e * ACTIVE_W + x;
                 if t < t_f0 && !prev_f1.is_empty() {
                     prev_f1[idx]
                 } else if t < t_f1 {
@@ -3000,8 +3114,8 @@ impl CameraTube {
         let cur_f1 = if std::ptr::eq(f0, f1) { None } else { Some(self.frame_photo(f1)) };
         let f1_ref: &[f64] = cur_f1.as_deref().unwrap_or(&cur_f0);
         let prev_f1 = std::mem::take(&mut self.prev_f1_photo);
-        let sig = self.read_currents_impl(&|ch, r, x, t| {
-            let idx = (r * ACTIVE_W + x) * 3 + ch;
+        let sig = self.read_currents_impl(&|ch, e, x, t| {
+            let idx = (picture_row(e) * ACTIVE_W + x) * 3 + ch;
             if t < t_f0 && !prev_f1.is_empty() {
                 prev_f1[idx]
             } else if t < t_f1 {
@@ -3014,12 +3128,26 @@ impl CameraTube {
         sig
     }
 
-    fn stripe_decode_raw(&mut self, f0: &Frame, f1: &Frame) -> Vec<[Vec<f32>; 3]> {
+    /// The stripe target's picture rows and guard rows, read, amplified and decoded.
+    fn stripe_decode_scan(&mut self, f0: &Frame, f1: &Frame) -> (Vec<[Vec<f32>; 3]>, Vec<[Vec<f32>; 3]>) {
         let frame_idx = self.frame;
         let mut sig = self.read(f0, f1);
+        let mut guard = std::mem::take(&mut self.guard_signal);
         self.head_amp.amplify(&mut sig, frame_idx);
-        let s = clamp_and_scale(&sig, self.black[STRIPE_SLOT], self.channels[STRIPE_SLOT].peak_signal_na);
-        self.decoder.as_ref().expect("stripe decoder").decode(&s)
+        self.head_amp.amplify_guard(&mut guard, frame_idx);
+        // the decoder's 1 H separation reads the line before, so it runs over every scan row in order
+        let bottom = guard.split_off(GUARD_ROWS);
+        let scan = TargetSignal { rows: guard.into_iter().chain(sig.rows).chain(bottom).collect() };
+        let s = clamp_and_scale(&scan, self.black[STRIPE_SLOT], self.channels[STRIPE_SLOT].peak_signal_na);
+        let mut rows = self.decoder.as_ref().expect("stripe decoder").decode(&s);
+        let bottom = rows.split_off(GUARD_ROWS + ACTIVE_H);
+        let mut guard: Vec<[Vec<f32>; 3]> = rows.drain(..GUARD_ROWS).collect();
+        guard.extend(bottom);
+        (rows, guard)
+    }
+
+    fn stripe_decode_raw(&mut self, f0: &Frame, f1: &Frame) -> Vec<[Vec<f32>; 3]> {
+        self.stripe_decode_scan(f0, f1).0
     }
 
     /// The stripe camera's colour of one frame: read, head amplifier, clamp and scale, decoder, then
@@ -3053,14 +3181,28 @@ impl CameraTube {
                 self.beam_on_at = None;
             }
         }
-        if self.layout == Layout::Stripe {
-            let rows = self.stripe_decode_raw(f0, f1);
-            return self.processor.process(&TargetSignal { rows });
-        }
-        let frame_idx = self.frame;
-        let mut sig = self.read(f0, f1);
-        self.head_amp.amplify(&mut sig, frame_idx);
-        self.processor.process(&sig)
+        let (video, guard) = if self.layout == Layout::Stripe {
+            let (rows, guard) = self.stripe_decode_scan(f0, f1);
+            self.processor.process_with_guard(&TargetSignal { rows }, &guard)
+        } else {
+            let frame_idx = self.frame;
+            let mut sig = self.read(f0, f1);
+            let mut guard = std::mem::take(&mut self.guard_signal);
+            self.head_amp.amplify(&mut sig, frame_idx);
+            self.head_amp.amplify_guard(&mut guard, frame_idx);
+            self.processor.process_with_guard(&sig, &guard)
+        };
+        // the system blanking drops the guard lines; they are kept here for the checks
+        self.guard_video = guard;
+        video
+    }
+
+    /// The last frame's guard rows after the processing amplifier, before the system blanking drops
+    /// them: the top `GUARD_ROWS` (frame rows `-GUARD_ROWS..0`), then the bottom `GUARD_ROWS` (from
+    /// `ACTIVE_H`), each `[R, G, B]` in the processing amplifier's output scale. Empty before the
+    /// first `video`.
+    pub fn guard_rows(&self) -> &[[Vec<f32>; 3]] {
+        &self.guard_video
     }
 
     /// The picture path: `read`, then the camera electronics, then the encoder.

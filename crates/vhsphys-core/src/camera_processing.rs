@@ -8,7 +8,7 @@
 //! FET noise), BBC Engineering 91 and BBC Monograph 47 (horizontal/vertical aperture correction and
 //! coring), EBU Tech 3335 (0.45 gamma law), and Panasonic WV-3110 / PK-958 (consumer camera figures).
 
-use super::camera::{picture_position_ph, TargetSignal};
+use super::camera::{scan_position_ph, TargetSignal, GUARD_ROWS};
 use super::consts::{ACTIVE_H, FS_BB};
 use crate::dsp::sample_cubic;
 use crate::geometry::{
@@ -23,6 +23,9 @@ use std::f64::consts::PI;
 
 /// Deterministic RNG stream for the camera head amplifier.
 pub const STREAM_CAMERA: u64 = 61;
+/// Deterministic RNG stream for the head amplifier on the guard lines, apart from the picture's so
+/// every picture row keeps its noise.
+pub const STREAM_CAMERA_GUARD: u64 = 62;
 /// White and black clip levels relative to peak white (US 4032974; contract).
 pub const WHITE_CLIP: f64 = 1.05;
 pub const BLACK_CLIP: f64 = -0.03;
@@ -280,8 +283,17 @@ impl HeadAmplifier {
 
     /// Noise and band on every row of `sig` (nA in, nA out), for frame `n`.
     pub fn amplify(&self, sig: &mut TargetSignal, n: i64) {
-        let row_stride = (ACTIVE_H * 3) as u64;
-        sig.rows.par_iter_mut().enumerate().for_each(|(r, chans)| {
+        self.amplify_rows(&mut sig.rows, n, STREAM_CAMERA, ACTIVE_H);
+    }
+
+    /// Noise and band on the guard rows of frame `n` (top rows, then bottom rows), nA in, nA out.
+    pub fn amplify_guard(&self, rows: &mut [[Vec<f32>; 3]], n: i64) {
+        self.amplify_rows(rows, n, STREAM_CAMERA_GUARD, 2 * GUARD_ROWS);
+    }
+
+    fn amplify_rows(&self, rows: &mut [[Vec<f32>; 3]], n: i64, stream: u64, rows_per_frame: usize) {
+        let row_stride = (rows_per_frame * 3) as u64;
+        rows.par_iter_mut().enumerate().for_each(|(r, chans)| {
             for (ch, row) in chans.iter_mut().enumerate() {
                 if row.is_empty() {
                     continue;
@@ -289,7 +301,7 @@ impl HeadAmplifier {
                 let index = (n as u64)
                     .wrapping_mul(row_stride)
                     .wrapping_add((r * 3 + ch) as u64) as i64;
-                let mut rng = Rng::new(self.seed, STREAM_CAMERA, index);
+                let mut rng = Rng::new(self.seed, stream, index);
                 // Generate padded white charge noise u = C_in * v so every sample has a full
                 // symmetric differentiator neighbourhood without boundary transients.
                 let len = row.len();
@@ -459,6 +471,28 @@ impl VideoProcessor {
 
     /// Clamp, gain, linearise, matrix, knee, gamma, aperture correction, clip.
     pub fn process(&self, sig: &TargetSignal) -> CameraVideo {
+        self.process_with_guard(sig, &[]).0
+    }
+
+    /// As `process`, with the guard rows of the frame (top `GUARD_ROWS`, then bottom `GUARD_ROWS`,
+    /// or none) beside the picture: they pass the same electronics and the vertical aperture
+    /// corrector takes them as the neighbours of the edge rows; the system blanking then drops
+    /// them. Returns the picture and the processed guard rows.
+    pub fn process_with_guard(
+        &self,
+        sig: &TargetSignal,
+        guard: &[[Vec<f32>; 3]],
+    ) -> (CameraVideo, Vec<[Vec<f32>; 3]>) {
+        assert!(guard.is_empty() || guard.len() == 2 * GUARD_ROWS, "guard rows come in two sets of GUARD_ROWS");
+        let top = guard.len() / 2;
+        // frame row of each row processed: guard rows above, the picture, guard rows below
+        let all: Vec<(isize, &[Vec<f32>; 3])> = guard[..top]
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (i as isize - top as isize, g))
+            .chain(sig.rows.iter().enumerate().map(|(r, row)| (r as isize, row)))
+            .chain(guard[top..].iter().enumerate().map(|(i, g)| ((sig.rows.len() + i) as isize, g)))
+            .collect();
         let do_flare = self.spec.corrections.flare && self.flare_coeff.iter().any(|&c| c != 0.0);
         let flare_offset = if do_flare {
             let sums: [f64; 3] = sig
@@ -482,18 +516,16 @@ impl VideoProcessor {
         let do_white = self.spec.corrections.white_shading && self.has_geometry;
         let need_pos = do_black || do_white;
 
-        let gamma_rows: Vec<[Vec<f32>; 3]> = sig
-            .rows
+        let gamma_rows: Vec<[Vec<f32>; 3]> = all
             .par_iter()
-            .enumerate()
-            .map(|(r, row)| {
+            .map(|&(r, row)| {
                 let Some(m) = self.matrix else {
                     return std::array::from_fn(|k| {
                         row[k]
                             .iter()
                             .enumerate()
                             .map(|(x, &i_na)| {
-                                let pos = need_pos.then(|| picture_position_ph(r, x as f64));
+                                let pos = need_pos.then(|| scan_position_ph(r, x as f64));
                                 let mut l = self.linear_sample(
                                     k,
                                     i_na,
@@ -515,7 +547,7 @@ impl VideoProcessor {
                 let w = row[0].len();
                 let mut out: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(w));
                 for x in 0..w {
-                    let pos = need_pos.then(|| picture_position_ph(r, x as f64));
+                    let pos = need_pos.then(|| scan_position_ph(r, x as f64));
                     let lin: [f64; 3] = std::array::from_fn(|k| {
                         self.linear_sample(k, row[k][x], flare_offset[k], pos, do_black, do_white)
                     });
@@ -538,7 +570,7 @@ impl VideoProcessor {
         let k_v = self.spec.aperture.vertical;
         let coring = self.spec.aperture.coring;
 
-        let rows: Vec<[Vec<f32>; 3]> = (0..n_rows)
+        let mut rows: Vec<[Vec<f32>; 3]> = (0..n_rows)
             .into_par_iter()
             .map(|r| {
                 let g_row = &gamma_rows[r][1];
@@ -562,7 +594,10 @@ impl VideoProcessor {
             })
             .collect();
 
-        CameraVideo { rows }
+        let bottom = rows.split_off(top + sig.rows.len());
+        let mut guard_out: Vec<[Vec<f32>; 3]> = rows.drain(..top).collect();
+        guard_out.extend(bottom);
+        (CameraVideo { rows }, guard_out)
     }
 }
 
