@@ -1025,8 +1025,11 @@ geometry reads `+73` in its top row. Columns are within `0.6` levels on both pat
   the outermost guard line; the beam shares `S_k` sum over every pass, guard passes included. Nothing that reaches
   an active row (the beam's `3 sigma_v`, the bending radius `BEND_RADIUS_MAX_LINES`, the vertical aperture's two
   rows) reaches past the guard rows, so an unscanned border would change no output and is left out there.
-- **Everything a scanned line has, a guard line has:** dark current, traps and held charge, the ACT flyback before
-  its pass, dynamic beam control, beam bending, burn and retention, `idle`, the beam-off start and the stripe filter.
+- **Everything a scanned line has, a guard line has:** dark current, traps and held charge, dynamic beam control,
+  beam bending, burn and retention, `idle`, the beam-off start and the stripe filter at the guard line's own row. The
+  ACT flyback is the exception: it runs before the picture lines only (`GUARD_ACT_FLYBACK = false`), because the first
+  picture lines of an ACT tube see no flyback before them and bloom as on a plain gun (US 4,143,305); with the
+  flyback before the guard lines too, they would pre-discharge the top of the picture and it would not bloom.
 - **Electronics and blanking.** Guard rows pass the head amplifier, with noise from their own stream
   (`STREAM_CAMERA_GUARD`, so every active row's noise is unchanged), and the processing amplifier, where the
   vertical aperture corrector takes them as the neighbours of the edge rows. The system blanking then drops them:
@@ -1042,12 +1045,21 @@ geometry reads `+73` in its top row. Columns are within `0.6` levels on both pat
 ### What the tests check (`tests/camera_guard_band.rs`)
 
 - On flat cards (capped, grey, white), for every tube with and without geometry, in both layouts and both engines,
-  the first and last four rows match the rows just inside them within `1.5` levels.
+  the first and last four rows match the rows just inside them within `1.5` levels. "The rows inside" are the line
+  through four rows of the same field and stripe phase (8, 16, 24 and 32 rows in), extrapolated to the edge row: two
+  fields of a lagging tube's flat card differ by up to `7` levels, and the geometry shading is steepest at the edges.
+  Where the same comparison already scatters by more than `1.5` levels among the interior rows, as a stripe camera's
+  rows do (up to `7` levels), the edge rows must stay within that scatter. Before the guard lines a stripe camera's
+  first row read up to `176` levels low. An ACT tube's first rows are left out: they see fewer flybacks than the
+  rows below them and read differently by design (a white stripe card's top row is `2` levels up, against `1.5`
+  in its interior), which `camera_highlights` tests; its last rows are checked.
 - The spurious signal is still made: a capped vidicon with geometry reads well above black in its outermost guard
   row, and the active rows do not.
 - Rows more than 32 rows from either edge match the engine before this section on a moving scene (frozen per-row
   sums), so the interior is untouched.
-- A capped camera's centre rows average black within the noise, for every tube.
+- A capped camera's centre rows average black within the noise, for every tube: within a quarter of one sample's
+  standard deviation (the gamma corrector bends the noise up near black; a noisy tube reads about `1.5` levels on
+  `8.5` of noise, a quiet one `0.00`).
 
 ### Out of scope
 

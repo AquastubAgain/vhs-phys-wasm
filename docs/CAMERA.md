@@ -106,6 +106,19 @@ the resulting signal current is returned to every aimed column that was captured
 below `V_BEND_ONSET_V` (including white at normal exposure) do not bend the beam, while bright
 overexposed spots pull charge from dark neighbours so the bloom grows with highlight level.
 
+**The edge of the scan.** A tube camera blanks its beam only for the retrace and blanks the
+picture for longer, so the beam scans a few lines beyond the picture and the system blanking
+drops them (*Photosensitive Camera Tubes and Devices Handbook*, 11.5.4). The model scans
+`GUARD_FIELD_LINES = 4` `[est]` guard lines at the top and bottom of each field, read in the
+vertical blanking interval with what a picture line has (dark current, traps, bending, the stripe
+filter at their own row, the head amplifier with noise of their own, the aperture corrector), and
+drops them before the encoder. The ACT flyback runs before the picture lines only, so the top of an
+ACT tube's picture still blooms (US 4,143,305). The first and last picture rows are then read like any other row: on
+flat cards they match the rows inside them within `1.5` levels, where before they read up to
+`+32` and `-41` levels off without geometry and `+103` with it. The spurious signal of the
+charged margin is still made, in the outermost guard lines. Black is set on the capped camera
+from the centre half of the picture rows (`docs/design/CAMERA_SCAN.md`, "The edge of the scan").
+
 ## Tube constants in seconds
 
 The beam lands with an exponential energy distribution. Its temperature voltage is
