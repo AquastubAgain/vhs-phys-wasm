@@ -13,8 +13,13 @@ while s.ready() > 0 { for f in s.process(8) { /* output frame */ } }
 s.finish();                     // flush the tail
 ```
 
-* Input frames are always `ACTIVE_W x ACTIVE_H` (754 x 480) RGB8. A host plugin
-  resamples to and from this size (the CLI uses ffmpeg's Lanczos/bicubic).
+* Input frames are always `ACTIVE_W x ACTIVE_H` RGB8 (754 x 480 in the 525-line engine,
+  740 x 576 in `vhsphys_core::pal`). A host plugin resamples to and from this size (the CLI
+  uses ffmpeg's Lanczos/bicubic).
+* The standard and the RF sample rate choose the engine at compile time:
+  `vhsphys_core::{ntsc, pal}` at the default `12x`, `ntsc_rf8` / `pal_rf8` at `8x` and
+  `ntsc_rf16` / `pal_rf16` at `16x`, each with its own `config`, `pipeline` and `audio`. The
+  crate root is `ntsc`.
 * Latency is three frames: `ready()` becomes positive once frame `k+3` has been
   pushed (or after `finish`).
 * `with_start` makes tape position, defects and timebase functions of the
@@ -54,16 +59,16 @@ plugin crates (OpenFX, After Effects, Premiere) built around a Rust effect core.
 
 ## Performance notes
 
-~13 fps at 8 cores for the full chain (about 2 fps with a camera tube, `docs/PERFORMANCE.md`). Hot spots: Lorentzian pulse rendering
-(~135 k reversals per field), the discriminator and the RF filters. Options if
-more speed is needed: a lower RF rate (8 x fsc, 1820 samples/line), f32 filters
-with SIMD, caching the per-field transitions across parameter changes that only
-touch playback, GPU offload of the pulse rendering.
+About 28 fps on 8 threads for the full chain at 754x480 (about 2 fps with a camera tube,
+`docs/PERFORMANCE.md`). The time is spread over the deck, the head and the record stage, with no
+single hot spot above 6 %. Options if more speed is needed: the `8x` engines (1820 samples/line,
+about a quarter faster), caching the per-field transitions across parameter changes that only
+touch playback, GPU offload of the pulse rendering and the deck.
 
 ## Things a plugin should add
 
 * Field-accurate output (59.94 fps) for interlaced hosts: decode fields instead
   of frames; the per-field structure already exists.
 * A progress/abort path (the session is already batch based).
-* Audio degradation (wow/flutter from the same timebase error, Hi-Fi carrier
-  dropouts, linear track hiss).
+* Routing the host's sound through `audio::AudioProcessor` (wow and flutter from the same
+  timebase error, linear track hiss and dropouts, the Hi-Fi carrier's dropouts and fallback).

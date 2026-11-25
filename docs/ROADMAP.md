@@ -2,13 +2,12 @@
 
 Development status and forward roadmap for `vhs-phys`.
 
-## 1. Currently being worked on
+## 1. Recently completed
 
-Active tasks in the current development cycle:
-
-- **PAL deck tuning**: Playback equaliser and head resonance scaled to the PAL carrier (vhs-decode RF peak ~4.3 MHz vs 3.9 MHz for NTSC); normalised 58 um track pitch reference for carrier-to-noise ratio.
+- **PAL deck tuning**: *(Completed)* Playback equaliser and head resonance scaled to the PAL carrier (vhs-decode RF peak ~4.3 MHz vs 3.9 MHz for NTSC); normalised 58 um track pitch reference for carrier-to-noise ratio.
 - **Camera tube limits** (`docs/CAMERA.md`): *(Completed)* Scanned target engine (`camera.rs`, `camera_processing.rs`) with time-based lag, ACT (`plumbicon-act`), DBC (`plumbicon-dbc`), beam-bending blooming, target materials (`vidicon`, `newvicon`, `saticon` refitted to BC4908, `chalnicon`), spectral taking and colour matrices (`spectral.rs`), scan geometry (`geometry.rs`), single-tube stripe layout (`stripe.rs`), retention/burn-in/warm-up (`docs/design/CAMERA_RETENTION.md`), the beam current, blooming and cold-start settings, and the camera schematic page. Trinicon single-tube cameras, permanent burn damage thresholds, and stripe-camera spectra remain out of scope.
-- **Engine-generic audio I/O**: Refactoring CLI audio I/O across 525-line and 625-line engines and standard verification checks in configuration overrides.
+- **Engine-generic audio I/O**: *(Completed)* CLI audio I/O generic over the 525-line and 625-line engines, and the standard's checks applied to configuration overrides.
+- **RF sample rate**: *(Completed)* `--rf-rate 8x|12x|16x` (`rf_rate.rs`), each rate compiled as its own engine; the pulse centre and the record reversals placed exactly, and the colour-under low-passed before it reaches the baseband grid (`docs/PERFORMANCE.md`, "The RF sample rate" and "Exact sampling"). Racks of `[[generation]]` tables run at `12x` only.
 - **Schematic UI integration**: *(Completed)* Television standard on the circuit page, camera tube selection and its settings on the camera page, and drawings that follow the settings (the stripe or prism camera) in the PySide6 schematic view (`docs/design/SCHEMATIC.md`).
 
 ## 2. Near-term physical modelling roadmap
@@ -17,10 +16,10 @@ Physical tape, deck, and circuit features planned for implementation in `vhsphys
 
 - **Non-linear noise reduction (HQ decks, SP only)**: High-pass path feeding a back-to-back diode limiter (US4597021A / US3944853) added to the FM signal, with a closed-form inverse filter on playback. *(Completed; switch `hq = true`)*
 - **Magnetic recording beyond the saturating relay**: Transition broadening via a switching-field distribution / Preisach model ($M(H) = M_s \tanh((H \pm H_c)/\Delta H_c)$), generating high-frequency recording loss and self-demagnetisation directly from physical state.
-- **Head pole-tip contour ("head bumps")**: Edge flux coupling on finite 50-100 um pole tips below 1 MHz, affecting colour-under (629 kHz) and linear audio low-end. *(Completed)*
+- **Head pole-tip contour ("head bumps")**: Edge flux coupling on finite 50-100 um pole tips below 1 MHz, affecting colour-under (629 kHz) and linear audio low-end. *(Completed for the picture, `heads.contour_amp`; the linear audio path does not use it yet)*
 - **Closed-loop chroma PLL**: Heterodyning colour-under through an analog phase detector, lag-lead loop filter, and VCO locked to burst to capture unlock hue smear, tape stretch, and head-switch phase jumps. *(Completed)*
 - **True 59.94 / 50 fps field-sequential input**: Mapping each incoming field to its own helical pass to model true interlace comb filtering on moving video. *(core API `Session::push_fields` done; the command line tool still reads progressive frames)*
-- **Hi-Fi depth-multiplex audio**: Dual FM audio carriers (1.3 / 1.7 MHz) recorded by a second pair of rotating heads buried beneath the video layer, including head-switch buzz (59.94 Hz) and tracking-loss fallback muting. *(simplified model done, `audio.hifi`; carrier model to do)*
+- **Hi-Fi depth-multiplex audio**: Dual FM audio carriers (1.3 / 1.7 MHz) recorded by a second pair of rotating heads buried beneath the video layer, including head-switch buzz (59.94 Hz) and tracking-loss fallback muting. *(carrier level per field from the head's share of its track, the tape's magnetisation and the spacing loss, dropout hold, head-switch buzz and fallback done, `audio.hifi`, `docs/AUDIO.md`; the FM carriers themselves and the 2:1 compander to do)*
 
 ## 3. Long-term goals
 
@@ -55,7 +54,8 @@ Platform expansion, performance architecture, and broader format support:
   - Adobe After Effects and Premiere Pro plugin wrappers.
   - Blender compositor / VSE integration (Python / C FFI).
 - **Cross-platform release binaries**:
-  - Automated CI release builds for macOS (`x86_64` and `aarch64` Apple Silicon) and Windows (`x86_64`) with bundled static dependencies.
+  - Automated CI release builds with bundled dependencies. *(Done: `.github/workflows/release.yml` builds the packaged window and the command line tool for Linux `x86_64`, Windows `x86_64` and macOS `aarch64` on a version tag; ffmpeg is not bundled)*
+  - macOS `x86_64` builds. *(To do)*
 - **Android APK**:
   - Mobile port leveraging the Rust core via NDK / Vulkan compute, scoped for mobile camera emulation and video processing.
 - **Expanded media and format coverage**:

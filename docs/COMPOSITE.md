@@ -2,8 +2,11 @@
 
 By default the simulator hands the deck's luma and chroma straight to the display, as an
 S-Video connection would. With the composite stage on, the picture instead goes through a
-composite cable: luma and chroma are summed on the NTSC subcarrier and a television's Y/C
-separator splits them again. Its artefacts sit on top of the tape's own.
+composite cable: luma and chroma are summed on the colour subcarrier of the television's system
+(3.58 MHz NTSC for `ntsc`, 4.43 MHz PAL for `pal` and `pal60`) and a television's Y/C separator
+splits them again. Its artefacts sit on top of the tape's own. The NTSC case is described first;
+"PAL" below gives what differs. A rack's `composite` link uses the same stage
+(`docs/BOUNCE.md`).
 
 ## Signal model
 
@@ -31,6 +34,25 @@ that subcarrier and low-passed to 1.3 MHz on the I axis and 0.6 MHz on Q.
 
 A comb falls back to the notch where it lacks a neighbouring picture line of the same
 field: `comb1h` on the first line of each field, `comb2h` on the first and the last.
+
+## PAL
+
+With a PAL television (`standard = "pal"`, or `pal60`, where an NTSC tape is played into a PAL
+set) the stage uses the PAL subcarrier, 4.43361875 MHz, as a continuous function of time: it is
+not locked to the 4 x fsc grid of the 525-line format, so its phase is computed per sample from
+the absolute sample index. The composite is `Y + cu sin(phi) + s cv cos(phi)`, with `s` the V
+switch (-1 on every odd global line, as in the recorder), and the demodulator undoes the switch
+with the same sign. U and V get the same low-pass (about 1.3 MHz), and the notch's band-pass is
+centred on 4.43 MHz.
+
+The PAL subcarrier and the V switch line up again only two lines apart, so the combs take their
+neighbours two lines away in the field: `comb1h` subtracts line `n - 2`, `comb2h` uses `n - 2` and
+`n + 2`. They fall back to the notch where those lines are missing. The television's subcarrier
+lock is still taken as perfect.
+
+In every standard the stage works on what the television's colour decoding has produced
+(`decode::decode_baseband` calls it after `decode_planes`), so with a PAL set the delay-line
+averaging of `docs/PAL.md` has already been applied to the colour it re-encodes.
 
 ## Using it
 

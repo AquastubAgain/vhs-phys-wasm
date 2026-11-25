@@ -50,7 +50,8 @@ afterwards.
 - **Sound.** The linear audio track shares the picture's physics: wow from the same capstan error,
   hum from the same supply ripple, bandwidth from the tape speed, dropouts from the same defect
   statistics. ntsc-rs has no audio (its FAQ points to the Chow Tape Model plugin). Hi-Fi audio is
-  available as a simplified model (`audio.hifi`).
+  available as an option (`audio.hifi`): its carrier level follows tracking, magnetisation and
+  spacing loss field by field, with dropout hold and fallback to the linear track.
 - **Tape speeds from geometry.** LP and EP are narrower tracks (28.9 and 19.3 um): the noise, the
   crosstalk and the tighter tracking tolerance follow. ntsc-rs lowers two low-pass cut-offs.
 - **The camera.** The picture can be taken by a tube camera before it is recorded: a scanned pickup-tube target that
@@ -65,10 +66,12 @@ afterwards.
 ## Where ntsc-rs is ahead
 
 - **Speed.** It runs in real time per its site, at resolutions well above NTSC; vhs-phys does
-  about 12-14 fps at standard definition on 8 cores, and about 2 fps with a camera tube on (`docs/PERFORMANCE.md`).
+  about 28 fps at standard definition on 8 threads (about a fifth more at `--rf-rate 8x`), and about 2 fps with a
+  camera tube on (`docs/PERFORMANCE.md`).
 - **Integration and maturity.** Plugins for After Effects, Premiere and OpenFX hosts (Resolve,
-  Hitfilm, Vegas), a web app, keyframing in hosts, an app with timeline, zoom and presets,
-  releases for three platforms. vhs-phys is a command line tool and a window.
+  Hitfilm, Vegas), a web app, keyframing in hosts, an app with timeline, zoom and presets.
+  vhs-phys is a command line tool and a window (released for Linux, Windows and macOS), with
+  automation curves from a file instead of keyframes in a host.
 - **Composite coverage.** Six chroma demodulation filters (box, notch, 1-line, 2-line, 2D,
   adaptive 2D) and tunable composite settings; vhs-phys has notch and two combs.
 - **Field handling and scale.** Upper, lower, both and interleaved field modes and a resolution

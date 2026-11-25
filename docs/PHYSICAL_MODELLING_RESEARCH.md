@@ -2,8 +2,9 @@
 
 `docs/COMPARISON.md` covers ntsc-rs. This page covers two more projects that model
 part of the same ground - `vhs-decode` (reverse-decoding real RF captures) and the
-Chow Tape Model (audio tape hysteresis) - and lists physics not yet in `vhs-phys`,
-each with the circuit or field theory behind it and roughly where it would go.
+Chow Tape Model (audio tape hysteresis) - and lists physics beyond the first model of
+`vhs-phys`, each with the circuit or field theory behind it, where it goes and whether it is
+in yet.
 
 ## 1. vhs-decode and Chow Tape Model
 
@@ -19,13 +20,13 @@ each with the circuit or field theory behind it and roughly where it would go.
 the README); `vhs-phys` generates the signal from a model instead of decoding a
 capture, so the two are complementary rather than competing. The relay model
 (`record.rs`) trades the hysteresis loop's fine structure for a form that holds up
-in the video RF domain at 42.95 MS/s; see 2.2 below for the effect of moving toward
+in the video RF domain at 28.6 to 57.3 MS/s (`--rf-rate`); see 2.2 below for the effect of moving toward
 Chow's formulation.
 
 ## 2. Roadmap
 
-Physics not yet implemented in `vhs-phys`, ordered roughly by how much of the picture
-each would change. For broader project goals (tooling, plugins, GPU architecture, format support),
+Physics beyond the first model, ordered roughly by how much of the picture each would change.
+Done: 2.1, 2.3 and 2.4; partly done: 2.5 and 2.6; not started: 2.2. For broader project goals (tooling, plugins, GPU architecture, format support),
 see `docs/ROADMAP.md`.
 
 ### 2.1 Non-linear noise reduction (HQ decks, SP only)
@@ -39,6 +40,9 @@ Patent sources only (US4597021A, US3944853), no standard figures to fit against;
 building it means choosing a corner and a limit level by ear or against a real HQ
 deck's measured response, then reusing the closed-form inverse already built for
 the LP/EP stage (`emphasis.rs`).
+
+Status: done. `hq = true` switches it on at SP (`emphasis::HQ_FIGURES`, after US 4,597,021), with
+the same closed-form inverse on playback; the corner and limit are estimates.
 
 ### 2.2 Magnetic recording beyond the saturating relay
 
@@ -59,6 +63,11 @@ response below 1 MHz. A multiplicative factor `1 + sum_m alpha_m cos(2 pi f L_m 
 v) exp(-beta_m f)` on the readback sensitivity would add this, affecting the
 colour-under carrier (629 kHz) and the audio low end.
 
+Status: done for the picture. `heads.contour_amp` (default 0, off) adds the echo the pole-face
+edges pick up a pole length (`pole_length_um`, 60 um) before and after the gap, confined below
+about 1.2 MHz so that the luma carrier sees none of it (`head.rs`). The linear audio path does not
+use it.
+
 ### 2.4 Closed-loop chroma PLL
 
 Chroma is demodulated against a fixed table with phase corrected per line
@@ -67,6 +76,9 @@ through a VCO locked to burst by an analog phase detector and a lag-lead filter.
 Modelling that loop (not just its steady state) would let a sudden phase jump -
 tape stretch, head switching - show up as genuine unlocking and hue smear rather
 than a smoothed correction.
+
+Status: done. `decode.chroma_pll = true` replaces the per-line smoothing by a second-order loop
+(`pll_omega_n`, `pll_zeta`) that freewheels on its last frequency while the burst is killed.
 
 ### 2.5 True 59.94 field-sequential input
 
@@ -81,9 +93,15 @@ progressive frames.
 ### 2.6 Hi-Fi depth-multiplex audio
 
 Hi-Fi records two FM carriers (1.3 / 1.7 MHz) with azimuth heads buried under the
-video track before it is recorded. Not modelled: only the linear audio track
-(`audio.rs`) exists. Adding it means a second pair of rotating heads in `record.rs`
+video track before it is recorded. Adding it in full means a second pair of rotating heads in `record.rs`
 and `head.rs` and an FM audio path in `audio.rs`; the degradation it would add -
 carrier dropping below the limiter on tracking error, giving 59.94 Hz switching
 buzz and a fallback mute to the linear track - is itself a reason to model it,
 since it is a real and fairly distinctive failure mode.
+
+Status: partly done. `audio.hifi = true` takes the sound from the helical tracks: on each field
+the carrier level follows the head's share over its own track, the tape's magnetisation and
+Wallace's spacing loss at the carrier wavelength, with dropout hold, field-rate head-switch buzz
+and a crossfade to the linear track (`audio.rs`, `docs/AUDIO.md`). The FM carriers are not
+recorded or demodulated, the FM noise is a level-dependent figure, and the compander is not
+modelled.

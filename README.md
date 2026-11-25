@@ -59,9 +59,10 @@ vhsphys run in.mp4 out.mp4 --preset worn --config my_tape.toml
   [Television standards](#television-standards). ffmpeg scales to the standard's
   picture and back, so any input size/rate works. The linear audio track
   is processed alongside the picture (or copied untouched with `--audio copy`).
-* About 11-14 frames per second on 8 cores (a 30 s 720p clip takes ~80 s; peak memory ~0.5 GB).
-  A camera tube ahead of the recorder is slower: about 2 frames per second with a Plumbicon
-  (`docs/PERFORMANCE.md`).
+* About 28 frames per second of 754x480 picture on 8 threads of an 8-core Ryzen 7 5800X, 32 on
+  16 threads (`worn`, the default `--rf-rate 12x`; `8x` is about a quarter faster, see
+  [RF sample rate](#rf-sample-rate)). A camera tube ahead of the recorder is slower: about 2 frames
+  per second with a Plumbicon (`docs/PERFORMANCE.md`).
 
 ## Condition presets
 
@@ -166,8 +167,8 @@ environment. Options of `python -m vhsgui`:
 * `input`: optional path to a video file.
 * `--binary PATH`: path to the `vhsphys` executable (defaults to `$VHSPHYS_BIN`,
   then `target/release`, `target/debug`, then the PATH).
-* `--panels`: start with the settings panels described below (the window
-  opens on the schematic by default, see [The schematic](#the-schematic)).
+* `--schematic` (the default) or `--panels`: start on the schematic (see
+  [The schematic](#the-schematic)) or on the settings panels described below.
 * `--page camera|circuit|outside`: the schematic page to start on (default
   `circuit`).
 * `--screenshot PNG`: save a picture of the window and exit (works with
@@ -177,7 +178,7 @@ The settings panels present the settings on the left and a looped preview on the
 right:
 
 * **Settings**: choose the input video, preset, and seed; set the generations,
-  the signal, the sound and the television standard; set up the camera (tube, iris, colour
+  the signal, the sound, the television standard and the RF rate; set up the camera (tube, iris, colour
   pickup, electronics, tube temperature, spectral colour, scan geometry, beam
   current, blooming, a cold start with its start temperature, the lens cap before
   the shot and the beam off at its start; the settings after the tube are inert while
@@ -392,7 +393,7 @@ Off by default (S-Video style). Enable with `--set composite.enabled=true --set 
 
 ### Sound
 
-Set with `--audio process|copy|none` (default `process`; `copy` leaves the input audio as it was, `none` removes it) or in the window with "Sound" (previews never process sound). The linear audio track is simulated by the same tape and deck as the picture: wow and flutter come from the same capstan error as the picture's timebase, hum from the same supply ripple that makes hum bars, bandwidth from the tape speed (-3 dB at about 10 / 5 / 3.3 kHz at SP / LP / EP), hiss from tape and head noise (about 42 dB SNR on a good SP tape), and dropouts from the same defect statistics (details in `docs/AUDIO.md`). Hi-Fi audio is modelled as an option, off by default: `--set audio.hifi=true` (config: `[audio]` / `hifi = true`). It is a simplified model with head-switch buzz and fallback to the linear track when tracking error exceeds a threshold.
+Set with `--audio process|copy|none` (default `process`; `copy` leaves the input audio as it was, `none` removes it) or in the window with "Sound" (previews never process sound). The linear audio track is simulated by the same tape and deck as the picture: wow and flutter come from the same capstan error as the picture's timebase, hum from the same supply ripple that makes hum bars, bandwidth from the tape speed (-3 dB at about 10 / 5 / 3.3 kHz at SP / LP / EP), hiss from tape and head noise (about 42 dB SNR on a good SP tape), and dropouts from the same defect statistics (details in `docs/AUDIO.md`). Hi-Fi audio is modelled as an option, off by default: `--set audio.hifi=true` (config: `[audio]` / `hifi = true`). On each field the carrier level follows the head's share over its own track, the tape's magnetisation and the spacing loss at the carrier's wavelength; a short dip holds the last sample, a longer loss on two fields in a row crossfades to the linear track, and the rotating heads add a field-rate head-switch buzz. The FM carriers themselves are not rendered, and the compander is not modelled.
 
 ## What is physically modelled
 
@@ -432,7 +433,7 @@ Comparison with other projects and roadmap: `docs/COMPARISON.md`,
 
 [ntsc-rs](https://ntsc.rs/) is a fast, polished analog-video effect: a signal-processing chain on
 YIQ fields that runs in real time and integrates cleanly with editing hosts. `vhs-phys` solves a
-different problem: by recording a 42.95 MS/s FM signal onto a 2D helical tape and reading it back
+different problem: by recording a 42.95 MS/s FM signal (at the default `--rf-rate 12x`) onto a 2D helical tape and reading it back
 through two physical heads and a deck, faults that are independent sliders in a filter chain emerge
 together from one physical parameter.
 
@@ -467,7 +468,7 @@ See [`docs/COMPARISON.md`](docs/COMPARISON.md) for a full breakdown of where eac
 
 ## Validation
 
-* Over 450 Rust tests (`cargo test --release`): carrier frequencies match the VHS
+* Over 500 Rust tests (`cargo test --release`): carrier frequencies match the VHS
   standard, the discriminator is exact, the chroma duty-cycle recording gain
   matches theory, spacing loss follows 54.6 dB per wavelength, the azimuth
   filter follows the sinc law, adjacent tracks are line aligned, creases sit at a
@@ -481,15 +482,20 @@ See [`docs/COMPARISON.md`](docs/COMPARISON.md) for a full breakdown of where eac
   sources off; for the camera: lag, build-up and decay against published
   figures at 50 and 60 Hz, comet tails with and without the ACT and
   diode guns, retention and burn, the colour matrices, the scan geometry and the
-  stripe camera's decoder, and an unchanged picture with the tube off.
-* Python lab (`python/`): checks the closed-form head physics against a full
-  numerical Karlqvist integration, and measures the real CLI end to end.
+  stripe camera's decoder, and an unchanged picture with the tube off; for the
+  sampling: the colour noise the RF grid itself makes at each `--rf-rate`. Frozen
+  hashes of 31 cases (`tests/bit_identity.rs`) guard the output, and batch size,
+  thread count and starting frame are checked not to change the picture.
+* Python tests (`python/tests`): the lab checks the closed-form head physics
+  against a full numerical Karlqvist integration and measures the real CLI end to
+  end; the rest cover the window, its backend, the schematic and the packaged app.
 
 ![validation](docs/img/validation.png)
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r python/requirements.txt
-cd python && ../.venv/bin/python -m pytest -q tests
+.venv/bin/pip install -r python/requirements-gui.txt    # optional: the window's tests skip without it
+cd python && QT_QPA_PLATFORM=offscreen ../.venv/bin/python -m pytest -q tests
 ../.venv/bin/python -m vhslab.report ../docs/img/validation.png ../target/release/vhsphys
 ```
 
@@ -500,6 +506,7 @@ cd python && ../.venv/bin/python -m pytest -q tests
 * Input is treated as a progressive source (the two fields of a frame come from
   the same image); there is no 59.94 fps field output yet. Field-sequential input exists in the core only (`Session::push_fields(f0, f1)`), while the command line tool still treats each input frame as progressive.
 * Print-through and the luma line-delay noise canceller are not modelled.
+* PAL has no Bruch blanking and no 625-line LP record rules (`docs/PAL.md`, "Not modelled").
 * The camera has no Trinicon tube, no stripe-camera spectra and no permanent burn damage, and the
   beam spot does not grow with beam current; the lists of what is estimated or unmeasured are in
   `docs/CAMERA.md` ("Known limits") and `docs/MEASUREMENTS_WANTED.md`.
@@ -509,18 +516,25 @@ cd python && ../.venv/bin/python -m pytest -q tests
 ## Layout
 
 ```
-crates/vhsphys-core   physics library (camera, record, tape, head, mech, electronics, decode, pipeline)
+crates/vhsphys-core   physics library (camera, record, tape, head, mech, electronics, decode, crt,
+                      pipeline, rack); examples/ has stage_times (where the time goes) and dump tools
 crates/vhsphys-cli    `vhsphys` command line tool (ffmpeg pipes)
 python/vhsgui         desktop front end (PySide6) for the command line tool
 python/vhslab         reference physics, validation report, tuning and plotting tools
+python/tests          pytest suite for the lab, the window and the packaged app
+presets/              example config files (`--config`)
+packaging/            PyInstaller spec and entry point of the packaged app
 docs/                 RESEARCH, ARCHITECTURE, ROADMAP, PLUGIN, PERFORMANCE, COMPARISON,
                       PHYSICAL_MODELLING_RESEARCH, TAPE_SPEEDS, COMPOSITE, AUDIO, INTERFERENCE,
-                      PAL, CAMERA, CAMERA_RESEARCH, MEASUREMENTS_WANTED, BOUNCE, design/, images
+                      PAL, CAMERA, CAMERA_RESEARCH, MEASUREMENTS_WANTED, BOUNCE, GPU_RESEARCH,
+                      design/, img/
+scripts/vhsphys-gui   run the window from the repository's virtual environment
 scripts/gallery.sh    regenerate the gallery images
 scripts/features.sh   regenerate the feature images
 scripts/interference.sh  regenerate the interference images
 scripts/camera.sh     regenerate the camera feature images
 scripts/screenshots.sh  regenerate the pictures of the window and of the camera and circuit pages
+scripts/package.sh    build the packaged app into dist/ (scripts/smoke_bundle.sh checks the archive)
 ```
 
 ## License
@@ -533,19 +547,20 @@ separate licence from the author.
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for full notes and physics references.
 
-### Currently being worked on
-* **PAL deck tuning**: Playback equaliser and head resonance scaled to the PAL carrier; 58 um track pitch reference for CNR.
+### Recently completed
+* **PAL deck tuning**: *(Completed)* Playback equaliser and head resonance scaled to the PAL carrier; 58 um track pitch reference for CNR.
 * **Camera tube limits**: *(Completed)* Scanned target engine, target materials (`vidicon`, `newvicon`, `saticon` refitted to BC4908, `chalnicon`), ACT/DBC/blooming, spectral taking and colour matrices, scan geometry, stripe layout, retention/burn-in/warm-up, beam current, blooming and cold-start settings, and the camera schematic page (`docs/CAMERA.md`).
-* **Engine-generic audio I/O**: Generic CLI audio I/O across 525-line and 625-line engines and standard verification checks.
+* **Engine-generic audio I/O**: *(Completed)* Generic CLI audio I/O across 525-line and 625-line engines and standard verification checks.
+* **RF sample rate**: *(Completed)* `--rf-rate 8x|12x|16x`, each rate compiled as its own engine, with exact pulse and reversal placement; racks run at `12x` only.
 * **Schematic UI integration**: *(Completed)* Television standard on the circuit page, camera tube selection and its settings on the camera page, and drawings that follow the settings (the stripe or prism camera) in the PySide6 schematic view.
 
 ### Near-term physical modelling
 * **HQ non-linear noise reduction** (SP only): Diode limiter circuit on pre-emphasised signal with inverse filter on playback (`hq = true`). *(Completed)*
 * **Magnetic recording beyond the relay**: Switching-field distribution / Preisach hysteresis ($M(H) = M_s \tanh((H \pm H_c)/\Delta H_c)$).
-* **Head pole-tip contour ("head bumps")**: Edge flux coupling below 1 MHz affecting colour-under (629 kHz) and audio. *(Completed)*
+* **Head pole-tip contour ("head bumps")**: Edge flux coupling below 1 MHz affecting colour-under (629 kHz) and audio. *(Completed for the picture, `heads.contour_amp`; the linear audio path does not use it yet)*
 * **Closed-loop chroma PLL**: Analog phase detector, loop filter, and burst-locked VCO for realistic unlock smear and head-switch phase jumps. *(Completed)*
 * **True 59.94 / 50 fps field-sequential input**: Independent field-to-pass mapping for genuine moving interlace comb filtering. *(core API `Session::push_fields` done; the command line tool still reads progressive frames)*
-* **Hi-Fi depth-multiplex audio**: Dual FM audio carriers (1.3 / 1.7 MHz) with separate rotating head pair, switching buzz, and fallback muting. *(simplified model done, `audio.hifi`; carrier model to do)*
+* **Hi-Fi depth-multiplex audio**: Dual FM audio carriers (1.3 / 1.7 MHz) with separate rotating head pair, switching buzz, and fallback muting. *(carrier level per field, dropout hold, buzz and fallback done, `audio.hifi`; the FM carriers themselves and the compander to do)*
 
 ### Long-term goals
 * **Parameter automation**: Time-varying keyframes and automation curves in the standalone app/CLI; per-frame parameter updates in preparation for plugin automation. *(Completed; mechanical crinkles planned)*
@@ -558,7 +573,7 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for full notes and physics references.
 ### Ultra-long-term goals
 * **GPU compute architecture**: Compute shaders (WGPU / Vulkan / Metal / DirectX) for Lorentzian pulse rendering, delay-line discriminator, and RF filters to achieve real-time ($\ge 24$ fps) playback.
 * **VFX and NLE plugins**: OpenFX (DaVinci Resolve, Nuke, Vegas), Adobe After Effects / Premiere Pro, and Blender compositor integration.
-* **Cross-platform release binaries**: Automated CI builds for macOS (`x86_64` and `aarch64` Apple Silicon) and Windows (`x86_64`).
+* **Cross-platform release binaries**: Automated CI builds on a version tag. *(Done for Linux `x86_64`, Windows `x86_64` and macOS `aarch64`; macOS `x86_64` to do)*
 * **Android APK**: Mobile port using NDK and Vulkan compute for retro camera emulation and video processing.
 * **Expanded media formats**: Analog formats (Betamax, Video8, Hi8, U-matic) and digital tape simulation (MiniDV / DVCAM macroblocking and dropouts).
 * **Multi-generation bounce simulation**: racks of decks of different standards with explicit links and a reference standards converter are in (`docs/BOUNCE.md`); still to come are cable and connector profiles, measured deck and converter profiles and previews of intermediate generations.

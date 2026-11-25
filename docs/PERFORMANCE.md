@@ -101,4 +101,4 @@ Each candidate below would change the output and needs a check that the result s
 3. Opposite-azimuth neighbour tracks at reduced bandwidth: about 9 %.
 4. The supply hum by rotating phasors: a few percent with the `worn` preset.
 
-Real time at 60 fps on an 8-core desktop needs about 1.6x to 2x more; on a 4-core machine it needs the GPU backend.
+Real time at 60 fps on an 8-core desktop needs about 1.6x to 2x more; on a 4-core machine it needs a GPU backend.

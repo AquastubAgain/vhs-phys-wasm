@@ -50,6 +50,8 @@ vhsphys run in.mp4 out.mp4 --config bounce.toml --record bounce.json
   `direct_yc_reference`.
 * `--set KEY=VALUE` applies to every generation. `--generations` and `--bypass` do not go with
   a rack.
+* A rack runs at the reference RF rate, `12x`. `--rf-rate`, `--set rf_rate=...` or a top-level
+  `rf_rate` naming another rate is an error.
 * `composite.enabled` is the connection to the television at the end, so it is kept on the
   last generation only. A composite hop between two decks is a `composite` link.
 * `--record FILE` writes what was built: every generation's standard, seed and first frame,

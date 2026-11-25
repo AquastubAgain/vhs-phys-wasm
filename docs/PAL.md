@@ -52,9 +52,9 @@ one. With the `worn` preset the clogged head's RF is about 14 % of the pristine 
 19 % in NTSC, and its dropout compensator is active for about 15 % of the field against 6 %.
 
 **Narrower tracks.** 49 um at SP, and the heads are as wide as the track. The head noise is media
-dominated and scales with the width read (see `TAPE_SPEEDS.md`), but the reference of that scaling
-is the format's own SP pitch, so a PAL SP head has the same carrier-to-noise ratio as an NTSC SP
-head `[est]`. The tape advance per field (467.8 um) is again 1.5 H of head travel, so neighbouring
+dominated and scales with the width read (see `TAPE_SPEEDS.md`) against one absolute reference,
+the 525-line SP pitch of 58 um (`head::REF_TRACK_PITCH_UM`), so a PAL SP head reads 0.7 dB less
+carrier-to-noise than an NTSC SP head and its media noise is 1.09 times larger `[est]`. The tape advance per field (467.8 um) is again 1.5 H of head travel, so neighbouring
 tracks are line aligned as in the 525-line format.
 
 **The camera.** The pickup-tube stage works at 625/50 as it does at 525/60: the read times, the frame period and
@@ -137,8 +137,10 @@ So the same misadjusted set shows an NTSC tape's phase error as a hue shift when
 Carried over from the 525-line format without a 625-line source:
 
 * the emphasis ratio (5) and the white and dark clip levels (as fractions of the sync-to-white span);
-* the deck's circuit figures: playback equaliser peaks, head resonance, FM and luma filters,
-  dropout compensator, AGC, chroma filters, APC and ACC loop speeds;
+* the deck's circuit figures: FM and luma filters, dropout compensator, AGC, chroma filters, APC
+  and ACC loop speeds. The playback equaliser peaks and the head resonance are the 525-line ones
+  scaled by the ratio of the mid-band carriers (4.3 / 3.9 MHz, `NOMINAL_CARRIER_HZ`), so they sit
+  at the same place relative to the PAL carrier; the 525-line figures themselves are estimates;
 * the head switch lead (6.5 H before the vertical interval, as at 525 lines);
 * the `Condition` laws and presets (head wear, clog, tape ageing). They were set against the 525-line
   picture. Because of the extra spacing loss above, `worn` and `bad` are harsher in PAL. `bad` loses

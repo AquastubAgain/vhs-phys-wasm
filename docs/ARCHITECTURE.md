@@ -9,10 +9,10 @@ engine uses the same 2730 and 910 samples per line at its own line rate (see
 
 | Domain | Rate | Samples per line | Used for |
 |---|---|---|---|
-| RF | 12 x fsc = 42.95 MS/s | 2730 | FM, tape, head, deck RF, discriminator |
+| RF | 12 x fsc = 42.95 MS/s (default; 8 x fsc = 28.64 MS/s and 16 x fsc = 57.27 MS/s with `--rf-rate`) | 2730 (1820, 3640) | FM, tape, head, deck RF, discriminator |
 | Baseband | 4 x fsc = 14.32 MS/s | 910 | video luma/chroma, display decode |
 
-A field is 262.5 lines = 716 625 RF samples, a frame 1 433 250. Field `n` is
+At `12x` a field is 262.5 lines = 716 625 RF samples, a frame 1 433 250. Field `n` is
 exactly one helical track; its playback head takes over 6.5 lines before the
 field's vertical sync (`consts::switch_time`). Global sample indices (i64) are
 the time axis for everything, so any process that is a function of global time
@@ -49,6 +49,7 @@ Shared, compiled once and common to both engines (nothing in them depends on the
 * `frame`: the RGB `Frame` (`video` re-exports it), so a frame made by one engine is a frame of the other
 * `dsp`: filters and resamplers
 * `rng`: the seeded random numbers
+* `rf_rate`: the RF sample rates (`RfRate`) an engine can be compiled for
 * `automation`: the schedule of time-varying parameters (`--automate`)
 * `interference_params`: the outside world as parameters
 
@@ -100,14 +101,24 @@ inside engine files that assert 525-line figures return early in the other engin
 ## Data flow per field
 
 ```
-Session::process(batch)
-  1 record_track(n)      parallel over tracks   video window -> Vec<Transition>   (+-2 neighbours kept)
-  2 render_rf(n)         parallel over tracks   own track + overlapped neighbours -> RF buffer
+Session::process(batch)   pushed frames are first encoded to baseband in parallel (raster or camera),
+                          then one graph of tasks runs; each starts as soon as the tasks it needs are done
+  record_track(n)      per track          video window -> Vec<Transition>   (+-2 neighbours kept),
+                                           its RF steps taken three lines at a time
+  render_rf(n)         per track          own track + overlapped neighbours -> RF buffer; needs the
+                                           transitions of n-2..n+2
                           controls (stride 16): timebase warp, extra spacing, oxide scale, lateral weights
-  3 segment(n)           parallel over fields   splice heads n-1|n|n+1 at the switch points,
-                          run the deck electronics (state warmed up on 2 lines either side)
-  4 decode_frame(k)      parallel over frames   sync/AFC/colour decode of fields 2k, 2k+1
+  segment(n)           per field          splice heads n-1|n|n+1 at the switch points, run the deck
+                                           electronics six lines at a time (state warmed up on 2 lines
+                                           either side); needs the RF of n-1..n+1
+  decode_baseband(k)   per frame          sync/AFC/colour decode of fields 2k, 2k+1, then the picture
+                                           tube scan; needs the segments of 2k..2k+2
 ```
+
+Every filter and the discriminator carry their state from one piece of a track or field to the
+next, so splitting the work into lines changes nothing in the output; it keeps the working buffers
+in the cache. `tests/schedule_invariance.rs` checks that the batch size, the thread count and the
+starting frame leave the picture alone.
 
 Ahead of all this, a session with a camera tube on hands each pushed frame to `CameraTube::encode_baseband` in place of
 `video::encode_frame` (`push_fields` goes to `encode_fields`). The camera lets the held input pictures charge the target of

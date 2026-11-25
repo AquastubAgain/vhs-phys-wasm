@@ -268,10 +268,12 @@ differential phase/gain from carrier-dependent head response.
 
 ## 6. Not modelled in this prototype (next steps)
 
-SECAM and S-VHS, composite PAL, the PAL LP record rules, Bruch burst blanking, LP/EP track geometry, linear audio and Hi-Fi audio, the
+SECAM and S-VHS, the PAL LP record rules, Bruch burst blanking, the FM carriers and
+compander of Hi-Fi audio (its carrier level and fallback are modelled, `docs/AUDIO.md`), the
 luma noise canceller of HQ decks (SP, playback only) and S-VHS sub-emphasis, tape
-print-through, a full Jiles-Atherton record model, detailed head contour effect,
-and an interlaced 59.94 fps output mode.
+print-through, a full Jiles-Atherton record model, and an interlaced 59.94 fps output mode.
+Composite PAL, LP/EP track geometry, linear audio and the head contour (head bumps) have been
+added since this list was first written.
 
 ## 7. Sources
 
@@ -315,7 +317,12 @@ Things the physics forced that a filter-chain approach would never have shown.
 6. **Sync detection must be tip referenced.** The fall from a bright picture into
    the front porch is steeper than the sync pulse; separators slice relative to
    the sync tip (the one level the picture cannot go below). A bad separator
-   reproduces "flagging" at the top of the field by itself.
+   reproduces "flagging" at the top of the field by itself. The tip is also flat
+   for the width of the pulse: after a bright picture the coupling can let a line
+   sag until its porch sits most of the way down to the tip, and an edge into that
+   porch only tells itself apart by falling again when the pulse begins. Without
+   that check about a hundred lines of a field locked early on the first frame of
+   a pristine tape.
 7. **Hum bars need gain modulation.** Additive hum is removed by the TV's back
    porch clamp. Visible bars come from the supply modulating the gain of the video
    stages, which moves whites while black stays clamped.
