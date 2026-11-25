@@ -149,7 +149,7 @@ pub fn phone_mean_envelope(mode: PhoneMode) -> f64 {
 
 /// Whether the scheduler gave subframe `s` to the phone.
 fn lte_subframe_on(seed: u64, s: i64) -> bool {
-    hash_unit(seed, s as u64, STREAM_LTE) < LTE_ON_PROBABILITY
+    hash_unit(seed, STREAM_LTE, s as u64) < LTE_ON_PROBABILITY
 }
 
 /// A subframe is ramped only at an edge that borders a silent one: two sent subframes in a row are one continuous burst.
@@ -211,7 +211,7 @@ fn partials(seed: u64) -> [Partial; PROGRAM_PARTIALS] {
     let total: f64 = raw.iter().sum();
     let mut out = [(0.0, 0.0, 0.0); PROGRAM_PARTIALS];
     for (k, (slot, a)) in out.iter_mut().zip(raw).enumerate() {
-        let phase = TAU * hash_unit(seed, k as u64, STREAM_PROGRAM);
+        let phase = TAU * hash_unit(seed, STREAM_PROGRAM, k as u64);
         *slot = (PROGRAM_BASE_HZ * PROGRAM_RATIO.powi(k as i32), a / total, phase);
     }
     out

@@ -34,10 +34,16 @@ use std::sync::OnceLock;
 pub(crate) const BURST_MEASURE_LEN: usize = if BURST_LEN < 36 { 12 } else { 20 };
 pub(crate) const BURST_MEASURE_START: usize = BURST_START + (BURST_LEN - BURST_MEASURE_LEN) / 2;
 
-/// Window a sync tip must fall in, IRE: 25 IRE either side of the 525-line sync tip, used as
-/// they stand at both rasters.
-const SYNC_TIP_MIN_IRE: f32 = -65.0;
-const SYNC_TIP_MAX_IRE: f32 = -15.0;
+/// How far a measured sync tip may sit from `SYNC_IRE` and still be taken for one, IRE: the DC
+/// error and hum a deck's playback leaves before the clamp.
+const SYNC_TIP_TOLERANCE_IRE: f32 = 25.0;
+/// How far the level may keep falling after the tip window, as a share of the sync amplitude: a
+/// sync tip is flat for the width of the pulse, while an edge into a porch that has sagged towards
+/// the tip level falls again when the pulse itself begins.
+const SYNC_TIP_FLATNESS: f32 = 0.25;
+/// Samples after the tip window over which the tip must stay flat: well inside the pulse
+/// (`HSYNC_W`), and long enough to reach the pulse from an edge a whole front porch before it.
+const SYNC_TIP_REST: usize = 32;
 /// Samples after the sync leading edge at which the back-porch clamp gate opens.
 const CLAMP_GATE_START: usize = 120;
 /// Length of the back-porch clamp gate in baseband samples.
@@ -137,9 +143,10 @@ pub fn head_parity_at(n: i64) -> usize {
 /// Like a TV's sync separator this is *tip referenced*: the slice level sits
 /// half a nominal sync amplitude (20 IRE at 525 lines) above the sync tip, and a candidate is
 /// only accepted if its tip really is at sync-tip level (about `SYNC_IRE`, allowing
-/// +/-25 IRE of DC error and hum) and stays there for the sync width. That
-/// rejects the steep fall from a bright picture into the front porch, which is
-/// larger than the sync pulse itself. Candidate edges are tried strongest first.
+/// +/-25 IRE of DC error and hum), is flat (the next 32 samples sit no lower) and stays
+/// there for the sync width. That rejects the steep fall from a bright picture into the
+/// front porch, which is larger than the sync pulse itself, also when the coupling has let
+/// the porch sag most of the way towards the tip. Candidate edges are tried strongest first.
 /// Returns `None` if no plausible pulse is found.
 pub fn find_sync(luma: &[f32], bb0: i64, n0: f64, search: i64) -> Option<f64> {
     let c = n0.round() as i64 - bb0;
@@ -157,7 +164,11 @@ pub fn find_sync(luma: &[f32], bb0: i64, n0: f64, search: i64) -> Option<f64> {
     for (_, i) in cands.into_iter().take(6) {
         let i = i as usize;
         let tip = luma[i + 8..i + 24].iter().sum::<f32>() / 16.0;
-        if !(SYNC_TIP_MIN_IRE..=SYNC_TIP_MAX_IRE).contains(&tip) {
+        if !(SYNC_IRE - SYNC_TIP_TOLERANCE_IRE..=SYNC_IRE + SYNC_TIP_TOLERANCE_IRE).contains(&tip) {
+            continue;
+        }
+        let rest = luma[i + 24..i + 24 + SYNC_TIP_REST].iter().sum::<f32>() / SYNC_TIP_REST as f32;
+        if rest < tip + SYNC_TIP_FLATNESS * SYNC_IRE {
             continue;
         }
         let mid = tip - 0.5 * SYNC_IRE;
@@ -375,10 +386,14 @@ pub fn decode_planes(k: i64, view: &StreamView, p: &DecodeParams, itf: &Interfer
             let phi = bi.atan2(br) - burst_angle(line);
             let wrap = |a: f64| (a + PI).rem_euclid(2.0 * PI) - PI;
             let killed = bmag < p.kill_threshold * p.burst_nominal;
+            // The ACC's control voltage cannot drive the amplifier past its largest gain, so the loop
+            // stops there when the burst is gone instead of winding up on the missing burst.
+            let g_max = p.acc_max_gain.ln();
+            let g_meas = (p.burst_nominal / bmag.max(1e-9)).ln().min(g_max);
             if j == 0 {
                 phi_s = wrap(phi);
                 freq_s = 0.0;
-                g_s = (p.burst_nominal / bmag.max(1e-9)).ln();
+                g_s = g_meas;
             } else {
                 if p.chroma_pll {
                     if !killed {
@@ -389,11 +404,12 @@ pub fn decode_planes(k: i64, view: &StreamView, p: &DecodeParams, itf: &Interfer
                         // Open-loop freewheeling during burst dropout
                         phi_s = wrap(phi_s + freq_s);
                     }
-                } else {
+                } else if !killed {
+                    // a burst-gated phase detector has nothing to compare on a line without burst,
+                    // so the loop holds its phase until the burst returns
                     phi_s += p.apc_alpha * wrap(wrap(phi) - phi_s);
                 }
-                let g = (p.burst_nominal / bmag.max(1e-9)).ln();
-                g_s += p.acc_alpha * (g - g_s);
+                g_s += p.acc_alpha * (g_meas - g_s);
             }
             let gain = g_s.exp().min(p.acc_max_gain);
             let (cr, sr) = ((-phi_s).cos(), (-phi_s).sin());
@@ -507,6 +523,21 @@ mod tests {
         }
         // sub-sample accuracy of the 50% point of a hard edge
         assert!((base - 299.5).abs() < 0.6, "{base}");
+    }
+
+    /// After a bright picture the coupling lets the whole line sag: the porch sits most of the
+    /// way down to where the tip would be on a clean line, and the fall from the picture into
+    /// that porch is the steepest edge near the sync. It must not be taken for the pulse.
+    #[test]
+    fn edge_into_a_sagged_porch_is_not_sync() {
+        let sag = -18.0f32;
+        let mut v = line_with_sync(300, sag);
+        for x in v[200..266].iter_mut() {
+            *x = 50.0 + sag;
+        }
+        let base = find_sync(&line_with_sync(300, sag), 0, 300.0, 40).unwrap();
+        let t = find_sync(&v, 0, 300.0, 40).unwrap();
+        assert!((t - base).abs() < 0.6, "found the porch edge at {t}, the pulse is at {base}");
     }
 
     #[test]
