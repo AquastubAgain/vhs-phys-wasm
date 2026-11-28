@@ -234,13 +234,13 @@ where
         if let Some(off) = schedule.tracking_offset(frame_pos) {
             tracking.offset_um += off;
         }
-        if let Some(wander) = schedule.eval("tracking_wander_um", frame_pos) {
+        if let Some(wander) = schedule.value_at("tracking_wander_um", frame_pos) {
             tracking.wander_um += wander;
         }
-        if let Some(slope) = schedule.eval("tracking_slope_um", frame_pos) {
+        if let Some(slope) = schedule.value_at("tracking_slope_um", frame_pos) {
             tracking.slope_um += slope;
         }
-        if let Some(bow) = schedule.eval("tracking_bow_um", frame_pos) {
+        if let Some(bow) = schedule.value_at("tracking_bow_um", frame_pos) {
             tracking.bow_um += bow;
         }
         if let Some(sp) = schedule.head_spacing(frame_pos) {
@@ -251,13 +251,13 @@ where
             hp.h0_um += HEAD_WEAR_H0_UM * wear;
             hp.gain *= (1.0 - HEAD_WEAR_GAIN_LOSS * wear).max(0.0);
         }
-        if let Some(gain_mod) = schedule.eval("head_gain", frame_pos) {
+        if let Some(gain_mod) = schedule.value_at("head_gain", frame_pos) {
             hp.gain *= gain_mod;
         }
-        if let Some(dh0) = schedule.eval("h0_um", frame_pos) {
+        if let Some(dh0) = schedule.value_at("h0_um", frame_pos) {
             hp.h0_um += dh0;
         }
-        if let Some(az) = schedule.eval("azimuth_error_deg", frame_pos) {
+        if let Some(az) = schedule.value_at("azimuth_error_deg", frame_pos) {
             hp.azimuth_error_deg += az;
         }
         if let Some(dist_cm) = schedule.head_magnet_cm(frame_pos) {
@@ -390,15 +390,15 @@ fn scan_frame(
     if let Some(schedule) = auto {
         let mut itf = base.clone();
         let mut changed = false;
-        if let Some(angle) = schedule.eval("crt_magnet_angle_deg", k as f64) {
+        if let Some(angle) = schedule.value_at("crt_magnet_angle_deg", k as f64) {
             itf.crt.magnet.angle_deg = angle;
             changed = true;
         }
-        if let Some(dist_cm) = schedule.eval("crt_magnet_cm", k as f64) {
+        if let Some(dist_cm) = schedule.value_at("crt_magnet_cm", k as f64) {
             itf.crt.magnet.rho_m = dist_cm / 100.0;
             changed = true;
         }
-        if let Some(z_cm) = schedule.eval("crt_magnet_z_cm", k as f64) {
+        if let Some(z_cm) = schedule.value_at("crt_magnet_z_cm", k as f64) {
             itf.crt.magnet.z_m = z_cm / 100.0;
             changed = true;
         }

@@ -159,7 +159,7 @@ impl AutomationTrack {
     }
 
     /// Evaluate the parameter curve at `frame`.
-    pub fn eval(&self, frame: f64) -> Option<f64> {
+    pub fn value_at(&self, frame: f64) -> Option<f64> {
         if self.keyframes.is_empty() {
             return None;
         }
@@ -230,38 +230,38 @@ impl AutomationSchedule {
     }
 
     /// Evaluate a parameter track by canonical name or alias.
-    pub fn eval(&self, name: &str, frame: f64) -> Option<f64> {
-        self.get_track(name).and_then(|track| track.eval(frame))
+    pub fn value_at(&self, name: &str, frame: f64) -> Option<f64> {
+        self.get_track(name).and_then(|track| track.value_at(frame))
     }
 
     /// Dynamic head tracking offset in um.
     pub fn tracking_offset(&self, frame: f64) -> Option<f64> {
-        self.eval("tracking_offset_um", frame)
+        self.value_at("tracking_offset_um", frame)
     }
 
     /// Dynamic additional head-tape spacing (oxide clogging) in um.
     pub fn head_spacing(&self, frame: f64) -> Option<f64> {
-        self.eval("head_spacing_um", frame)
+        self.value_at("head_spacing_um", frame)
     }
 
     /// Dynamic head wear in um.
     pub fn head_wear(&self, frame: f64) -> Option<f64> {
-        self.eval("head_wear_um", frame)
+        self.value_at("head_wear_um", frame)
     }
 
     /// Dynamic mechanical tension offset.
     pub fn tension(&self, frame: f64) -> Option<f64> {
-        self.eval("tension_offset", frame)
+        self.value_at("tension_offset", frame)
     }
 
     /// Dynamic head magnet distance in cm.
     pub fn head_magnet_cm(&self, frame: f64) -> Option<f64> {
-        self.eval("head_magnet_cm", frame)
+        self.value_at("head_magnet_cm", frame)
     }
 
     /// Dynamic camera iris exposure offset in stops.
     pub fn iris_stops(&self, frame: f64) -> Option<f64> {
-        self.eval("iris_stops", frame)
+        self.value_at("iris_stops", frame)
     }
 
     /// The last step of every loader: refuse names the engine does not read and keyframes that are not finite, rename each
@@ -407,12 +407,12 @@ mod tests {
     #[test]
     fn track_evaluation_constant_and_empty() {
         let empty = AutomationTrack::default();
-        assert_eq!(empty.eval(0.0), None);
+        assert_eq!(empty.value_at(0.0), None);
 
         let c = AutomationTrack::constant(4.2);
-        assert_eq!(c.eval(-10.0), Some(4.2));
-        assert_eq!(c.eval(0.0), Some(4.2));
-        assert_eq!(c.eval(100.0), Some(4.2));
+        assert_eq!(c.value_at(-10.0), Some(4.2));
+        assert_eq!(c.value_at(0.0), Some(4.2));
+        assert_eq!(c.value_at(100.0), Some(4.2));
     }
 
     #[test]
@@ -421,11 +421,11 @@ mod tests {
             Keyframe::linear(0.0, 10.0),
             Keyframe::linear(10.0, 20.0),
         ]);
-        assert_eq!(track.eval(-5.0), Some(10.0));
-        assert_eq!(track.eval(0.0), Some(10.0));
-        assert_eq!(track.eval(5.0), Some(15.0));
-        assert_eq!(track.eval(10.0), Some(20.0));
-        assert_eq!(track.eval(20.0), Some(20.0));
+        assert_eq!(track.value_at(-5.0), Some(10.0));
+        assert_eq!(track.value_at(0.0), Some(10.0));
+        assert_eq!(track.value_at(5.0), Some(15.0));
+        assert_eq!(track.value_at(10.0), Some(20.0));
+        assert_eq!(track.value_at(20.0), Some(20.0));
     }
 
     #[test]
@@ -434,10 +434,10 @@ mod tests {
             Keyframe::hold(0.0, 5.0),
             Keyframe::hold(10.0, 15.0),
         ]);
-        assert_eq!(track.eval(0.0), Some(5.0));
-        assert_eq!(track.eval(9.99), Some(5.0));
-        assert_eq!(track.eval(10.0), Some(15.0));
-        assert_eq!(track.eval(20.0), Some(15.0));
+        assert_eq!(track.value_at(0.0), Some(5.0));
+        assert_eq!(track.value_at(9.99), Some(5.0));
+        assert_eq!(track.value_at(10.0), Some(15.0));
+        assert_eq!(track.value_at(20.0), Some(15.0));
     }
 
     #[test]
@@ -447,11 +447,11 @@ mod tests {
             Keyframe::smooth(10.0, 100.0),
         ]);
         // Midpoint of smoothstep 3*(0.5)^2 - 2*(0.5)^3 = 0.75 - 0.25 = 0.5
-        let mid = track.eval(5.0).unwrap();
+        let mid = track.value_at(5.0).unwrap();
         assert!((mid - 50.0).abs() < 1e-6);
 
         // Near start, slope is shallower than linear (10 * 2.5 = 25 vs 0.25^2*(3-0.5) = 0.0625*2.5 = 0.15625 * 100 = 15.625)
-        let early = track.eval(2.5).unwrap();
+        let early = track.value_at(2.5).unwrap();
         assert!(early < 25.0);
     }
 
@@ -534,8 +534,8 @@ frame, tracking_offset_um, head_spacing_um
         assert!(!schedule.tracks.contains_key("clog"));
         assert!(schedule.tracks.contains_key("my_own_curve"));
         assert_eq!(schedule.head_spacing(0.0), Some(0.3));
-        assert_eq!(schedule.eval("spacing", 0.0), Some(0.3));
-        assert_eq!(schedule.eval("my_own_curve", 0.0), Some(9.0));
+        assert_eq!(schedule.value_at("spacing", 0.0), Some(0.3));
+        assert_eq!(schedule.value_at("my_own_curve", 0.0), Some(9.0));
         assert!(schedule.get_track("clogging").is_some());
     }
 
@@ -594,7 +594,7 @@ frame, param, value
         let camera = schedule.subset(&["iris", "h0_um"]);
         assert_eq!(camera.tracks.len(), 1);
         assert_eq!(camera.iris_stops(0.0), Some(1.0));
-        assert_eq!(camera.eval("head_gain", 0.0), None);
+        assert_eq!(camera.value_at("head_gain", 0.0), None);
         assert_eq!(schedule.tracks.len(), 2, "the original is left alone");
     }
 }

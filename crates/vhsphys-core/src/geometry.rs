@@ -570,7 +570,7 @@ fn fft_2d(buf: &mut [(f64, f64)], inverse: bool) {
     }
 }
 
-fn build_kernel_fft(eval: impl Fn(f64) -> f64) -> Vec<(f64, f64)> {
+fn build_kernel_fft(radial: impl Fn(f64) -> f64) -> Vec<(f64, f64)> {
     let dx_c = (2.0 * X_EDGE_PH) / OPTICS_CW as f64;
     let dy_c = 1.0 / OPTICS_CH as f64;
     let d0 = UNIT_SQUARE_MEAN_R * 0.5 * (dx_c + dy_c);
@@ -583,7 +583,7 @@ fn build_kernel_fft(eval: impl Fn(f64) -> f64) -> Vec<(f64, f64)> {
         for dx in -max_dx..=max_dx {
             let ix = dx.rem_euclid(OPTICS_NX as isize) as usize;
             let d = if dx == 0 && dy == 0 { d0 } else { (dx as f64 * dx_c).hypot(py) };
-            buf[iy * OPTICS_NX + ix] = (eval(d), 0.0);
+            buf[iy * OPTICS_NX + ix] = (radial(d), 0.0);
         }
     }
     fft_2d(&mut buf, false);

@@ -103,7 +103,7 @@ impl Bank {
         Self { f, a, ph }
     }
 
-    fn eval(&self, t: f64) -> f64 {
+    fn value_at(&self, t: f64) -> f64 {
         let mut s = 0.0;
         for i in 0..self.f.len() {
             s += self.a[i] * (2.0 * PI * self.f[i] * t + self.ph[i]).cos();
@@ -138,7 +138,7 @@ impl Mech {
 
     /// Continuous time-base error in seconds at global time `t` (s).
     fn base(&self, t: f64) -> f64 {
-        let mut e = self.slow.eval(t) + self.tension.eval(t) + self.stick.eval(t);
+        let mut e = self.slow.value_at(t) + self.tension.value_at(t) + self.stick.value_at(t);
         let w = 2.0 * PI * FRAME_RATE;
         for k in 0..3 {
             let amp = self.p.drum_ns * 1e-9 / ((k + 1) * (k + 1)) as f64 * 1.3;
@@ -150,12 +150,12 @@ impl Mech {
     /// Capstan wow: the slow drift of the transport, seconds at time `t`. The audio track is
     /// read by a stationary head, so this is the speed error the sound shares with the picture.
     pub fn wow(&self, t: f64) -> f64 {
-        self.slow.eval(t)
+        self.slow.value_at(t)
     }
 
     /// Faster transport error: the tape-path resonance and stick-slip scrape, seconds.
     pub fn flutter(&self, t: f64) -> f64 {
-        self.tension.eval(t) + self.stick.eval(t)
+        self.tension.value_at(t) + self.stick.value_at(t)
     }
 
     fn line_node(&self, l: i64) -> f64 {

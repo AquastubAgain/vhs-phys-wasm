@@ -95,9 +95,9 @@ frame, iris, tracking, clog, magnet_angle, slope, bow, wear, tension, head_magne
     assert_eq!(schedule.iris_stops(5.0), Some(1.0));
     assert_eq!(schedule.tracking_offset(5.0), Some(5.0));
     assert_eq!(schedule.head_spacing(5.0), Some(0.2));
-    assert_eq!(schedule.eval("crt_magnet_angle_deg", 5.0), Some(45.0));
-    assert_eq!(schedule.eval("tracking_slope_um", 5.0), Some(2.5));
-    assert_eq!(schedule.eval("tracking_bow_um", 5.0), Some(1.5));
+    assert_eq!(schedule.value_at("crt_magnet_angle_deg", 5.0), Some(45.0));
+    assert_eq!(schedule.value_at("tracking_slope_um", 5.0), Some(2.5));
+    assert_eq!(schedule.value_at("tracking_bow_um", 5.0), Some(1.5));
     assert_eq!(schedule.head_wear(5.0), Some(0.25));
     assert_eq!(schedule.tension(5.0), Some(-0.2));
     assert_eq!(schedule.head_magnet_cm(5.0), Some(6.0));
@@ -108,25 +108,25 @@ frame, param, value
 10, wander, 3.0
 ";
     let schedule = AutomationSchedule::from_csv_str(events).unwrap();
-    assert_eq!(schedule.eval("tracking_wander_um", 5.0), Some(1.5));
+    assert_eq!(schedule.value_at("tracking_wander_um", 5.0), Some(1.5));
 }
 
 #[test]
 fn names_resolve_in_both_directions() {
     let mut schedule = AutomationSchedule::new();
     schedule.set_track("iris_stops", AutomationTrack::constant(1.5));
-    assert_eq!(schedule.eval("iris", 3.0), Some(1.5));
-    assert_eq!(schedule.eval("exposure", 3.0), Some(1.5));
-    assert_eq!(schedule.eval("iris_stops", 3.0), Some(1.5));
+    assert_eq!(schedule.value_at("iris", 3.0), Some(1.5));
+    assert_eq!(schedule.value_at("exposure", 3.0), Some(1.5));
+    assert_eq!(schedule.value_at("iris_stops", 3.0), Some(1.5));
 
     let mut schedule = AutomationSchedule::new();
     schedule.set_track("iris", AutomationTrack::constant(2.5));
     assert_eq!(schedule.iris_stops(3.0), Some(2.5));
-    assert_eq!(schedule.eval("iris", 3.0), Some(2.5));
+    assert_eq!(schedule.value_at("iris", 3.0), Some(2.5));
 
     // The programmatic API keeps any other name as given.
     schedule.set_track("my_own_curve", AutomationTrack::constant(7.0));
-    assert_eq!(schedule.eval("my_own_curve", 0.0), Some(7.0));
+    assert_eq!(schedule.value_at("my_own_curve", 0.0), Some(7.0));
 }
 
 #[test]
