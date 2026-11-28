@@ -136,6 +136,7 @@ pub struct Defect {
     pub strength: f64,
 }
 
+#[derive(Clone)]
 pub struct Tape {
     pub p: TapeParams,
     seed: u64,
@@ -183,6 +184,14 @@ impl Tape {
     /// which lies along the tape edge, finds its dropouts.
     pub fn defects_in_band(&self, u0_um: f64, u1_um: f64, v0_um: f64, v1_um: f64) -> Vec<Defect> {
         let mut out = Vec::new();
+        self.defects_in_band_into(u0_um, u1_um, v0_um, v1_um, &mut out);
+        out
+    }
+
+    /// As `defects_in_band`, into `out` (emptied first), so a caller that keeps `out` does not
+    /// allocate once it has room for the densest stretch.
+    pub fn defects_in_band_into(&self, u0_um: f64, u1_um: f64, v0_um: f64, v1_um: f64, out: &mut Vec<Defect>) {
+        out.clear();
         let (iu0, iu1) = ((u0_um / CELL_U).floor().max(0.0) as i64, (u1_um / CELL_U).floor() as i64);
         let (iv0, iv1) = ((v0_um / CELL_V).floor().max(0.0) as i64, (v1_um / CELL_V).floor() as i64);
         for iu in iu0..=iu1 {
@@ -190,11 +199,10 @@ impl Tape {
                 if (iv as f64) * CELL_V > TAPE_WIDTH_MM * 1000.0 {
                     continue;
                 }
-                self.cell_defects(iu, iv, &mut out);
+                self.cell_defects(iu, iv, out);
             }
         }
         out.retain(|d| d.u >= u0_um && d.u < u1_um && d.v >= v0_um && d.v < v1_um);
-        out
     }
 
     /// All point defects whose cell intersects track `n`'s neighbourhood.

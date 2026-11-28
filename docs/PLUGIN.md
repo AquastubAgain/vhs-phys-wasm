@@ -37,8 +37,10 @@ s.finish();                     // flush the tail
 * A host with several generations uses `Chain::with_start(stages, start)` instead
   of a `Session` (same `push` / `ready` / `process` / `finish`).
 * Sound goes through `audio::AudioProcessor::new(&params, rate, channels)` and
-  `process(interleaved, start_sample)`, whose output is delayed by `latency()`
-  samples.
+  `process(interleaved, start_sample)` (or `process_into`, which allocates nothing), whose
+  output is delayed by `latency()` samples. A realtime host computes the Hi-Fi fields on another
+  thread (`hifi_fields`, `offer_field`, `release_fields`; `docs/AUDIO.md`, "Streaming in a host").
+  [Tayp](https://github.com/allthemalware/tayp) is a CLAP audio plugin built this way.
 
 ## Hosting model
 
@@ -71,4 +73,5 @@ touch playback, GPU offload of the pulse rendering and the deck.
   of frames; the per-field structure already exists.
 * A progress/abort path (the session is already batch based).
 * Routing the host's sound through `audio::AudioProcessor` (wow and flutter from the same
-  timebase error, linear track hiss and dropouts, the Hi-Fi carrier's dropouts and fallback).
+  timebase error, linear track hiss and dropouts, the Hi-Fi carrier's dropouts and fallback); the
+  Tayp's engine (`src/engine.rs` in its repository) shows the realtime side.

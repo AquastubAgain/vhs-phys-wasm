@@ -30,16 +30,16 @@
 //! processor can start anywhere in the programme and any split of the input gives the
 //! same output.
 
-use crate::dsp::{lagrange3, Biquad};
+use crate::dsp::Biquad;
 use crate::interference_params::InterferenceParams;
-use crate::rng::Rng;
+use crate::tape_audio::{alpha_of, read_delayed, saturate, Alc, NoiseGen, SpacingLoss};
 use crate::standard::TvStandard;
 use super::consts::{switch_time, FIELD_RF, FRAME_RATE, HEAD_SPEED, STANDARD, TRACK_PITCH_UM};
 use super::head::{Controls, HeadParams};
 use super::interference::{audio_add, audio_gain};
 use super::mech::Mech;
 use super::pipeline::Params;
-use super::tape::{Kind, Tape};
+use super::tape::{Defect, Kind, Tape};
 use super::tracking::{self, TrackingParams};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -48,21 +48,19 @@ use std::f64::consts::PI;
 
 /// Frames processed per internal step (bounds the scratch memory of one call).
 const CHUNK: usize = 2048;
-/// Noise is generated in blocks of this many samples, each seeded from its block index.
-const NOISE_BLOCK: usize = 1024;
 /// Rng streams of the audio path (the other modules use 11..15, 31..33, 51).
 const STREAM_HISS: u64 = 71;
-/// Half length of the spacing-loss FIR (taps `2 * FIR_HALF + 1`); it also delays the signal by this much.
+/// Half length of the spacing-loss FIR at `REF_RATE` (taps `2 * half + 1`); it also delays the
+/// signal by this much. At higher rates it grows with the rate so the filter spans the same time.
 const FIR_HALF: usize = 24;
+/// Sample rate at which the hiss levels, the spacing-loss bank and the filter length are set. At
+/// other rates the hiss keeps its spectral density and the bank its range of spacings, so the
+/// sound depends on the tape and the deck, not on the host's rate.
+const REF_RATE: f64 = 48_000.0;
 /// The linear audio track occupies this band at the tape edge (um across the tape).
 const BAND_UM: f64 = 1000.0;
 /// Each of the two stereo tracks is this wide, at the two ends of the band (um).
 const STEREO_TRACK_UM: f64 = 350.0;
-/// Spacing-loss filter bank: first non-zero node and the ratio between nodes (in units of
-/// the dimensionless loss rate `alpha`, see `SpacingLoss`), up to `ALPHA_MAX`.
-const ALPHA_FIRST: f64 = 0.04;
-const ALPHA_RATIO: f64 = 1.6;
-const ALPHA_MAX: f64 = 7.0;
 /// Q of the Butterworth sections.
 const Q_BUTTER: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// Picture CNR (dB, `heads[*].cnr_db`) and media AM noise at which the hiss level parameters apply.
@@ -86,8 +84,10 @@ const HIFI_HOLD_MAX_S: f64 = 0.002;
 const HIFI_RECOVER_FIELDS: i64 = 30;
 /// Linear crossfade duration when `plays_hifi` changes, s. [est]
 const HIFI_XFADE_S: f64 = 0.005;
-/// Number of per-field carrier entries cached by `AudioProcessor`.
+/// Number of per-field carrier entries cached by `AudioProcessor` (see `set_field_cache_capacity`).
 const HIFI_CACHE_CAP: usize = 64;
+/// Defects under the linear head that the working buffers make room for at the start; they grow past it if a stretch of tape needs more.
+const DEFECTS_RESERVE: usize = 64;
 /// Share of the supply hum in the Hi-Fi output (the carriers are frequency modulated, so ripple barely reaches them).
 const HIFI_HUM_SHARE: f64 = 0.1;
 /// Decay time of the head-switch transient, seconds.
@@ -192,180 +192,6 @@ impl Default for AudioParams {
     }
 }
 
-// ------------------------------------------------------------------ pieces
-
-/// Automatic level control: a peak envelope follower (fast attack, slow release) drives a
-/// compressor with a hard threshold, so signals below it pass untouched and the gain does
-/// not depend on the history.
-struct Alc {
-    env: f64,
-    thr: f64,
-    ratio: f64,
-    att: f64,
-    rel: f64,
-}
-
-impl Alc {
-    fn new(a: &AudioParams, rate: f64) -> Self {
-        let coef = |ms: f64| (-1.0 / (ms.max(1e-3) * 1e-3 * rate)).exp();
-        Self { env: 0.0, thr: a.alc_threshold.max(1e-3), ratio: a.alc_ratio.max(1.0), att: coef(a.alc_attack_ms), rel: coef(a.alc_release_ms) }
-    }
-
-    #[inline]
-    fn tick(&mut self, x: f64) -> f64 {
-        let a = x.abs();
-        let c = if a > self.env { self.att } else { self.rel };
-        self.env = c * self.env + (1.0 - c) * a;
-        if self.env > self.thr {
-            x * (self.thr + (self.env - self.thr) / self.ratio) / self.env
-        } else {
-            x
-        }
-    }
-}
-
-/// Tape saturation with a bias offset `b`; the DC the offset creates is not recorded.
-#[inline]
-fn saturate(x: f64, drive: f64, b: f64) -> f64 {
-    ((drive * (x + b)).tanh() - (drive * b).tanh()) / drive
-}
-
-/// Sample of `buf` that is `delay` samples (>= 1) older than index `n`, by 4-point Lagrange
-/// interpolation. Reads `buf[n + 1 - floor(delay) - 3 ..= n + 1 - floor(delay)]`.
-#[inline]
-fn read_delayed(buf: &[f32], n: usize, delay: f64) -> f32 {
-    let whole = delay.floor();
-    let h = lagrange3(1.0 + (delay - whole));
-    let m = n + 1 - whole as usize;
-    (h[0] * buf[m] as f64 + h[1] * buf[m - 1] as f64 + h[2] * buf[m - 2] as f64 + h[3] * buf[m - 3] as f64) as f32
-}
-
-/// White Gaussian noise that is a pure function of (seed, stream, absolute sample index):
-/// block `b` is drawn from `Rng::new(seed, stream, b)`.
-struct NoiseGen {
-    seed: u64,
-    stream: u64,
-    block: i64,
-    buf: Vec<f32>,
-}
-
-impl NoiseGen {
-    fn new(seed: u64, stream: u64) -> Self {
-        Self { seed, stream, block: i64::MIN, buf: vec![0.0; NOISE_BLOCK] }
-    }
-
-    /// Unit-variance noise for samples `k0 .. k0 + out.len()`.
-    fn fill(&mut self, k0: i64, out: &mut [f32]) {
-        for (i, o) in out.iter_mut().enumerate() {
-            let k = k0 + i as i64;
-            let b = k.div_euclid(NOISE_BLOCK as i64);
-            if b != self.block {
-                let mut rng = Rng::new(self.seed, self.stream, b);
-                for v in self.buf.iter_mut() {
-                    *v = rng.gauss();
-                }
-                self.block = b;
-            }
-            *o = self.buf[k.rem_euclid(NOISE_BLOCK as i64) as usize];
-        }
-    }
-}
-
-/// Dimensionless loss rate of a spacing `d_um`: the loss at angular frequency `w` (rad per
-/// sample) is `exp(-alpha |w|)`, which is the spacing loss `exp(-2 pi f d / v)`.
-fn alpha_of(d_um: f64, rate: f64, speed_m_s: f64) -> f64 {
-    rate * d_um * 1e-6 / speed_m_s
-}
-
-/// Symmetric FIR whose response is `exp(-alpha |w|)` for `|w| <= pi`, windowed and normalised
-/// to unit gain at DC. (The impulse response of that spectrum is a Lorentzian, the same
-/// kernel as the picture's head pulse.)
-fn spacing_taps(alpha: f64, half: usize) -> Vec<f32> {
-    let n_taps = 2 * half + 1;
-    if alpha < 1e-9 {
-        let mut h = vec![0.0f32; n_taps];
-        h[half] = 1.0;
-        return h;
-    }
-    let mut h: Vec<f64> = (0..n_taps)
-        .map(|j| {
-            let n = j as f64 - half as f64;
-            let sign = if (j as i64 - half as i64) % 2 == 0 { 1.0 } else { -1.0 };
-            let lorentz = alpha * (1.0 - sign * (-alpha * PI).exp()) / (alpha * alpha + n * n) / PI;
-            let window = 0.5 * (1.0 + (PI * n / (half as f64 + 1.0)).cos());
-            lorentz * window
-        })
-        .collect();
-    let sum: f64 = h.iter().sum();
-    h.iter_mut().for_each(|v| *v /= sum);
-    h.into_iter().map(|v| v as f32).collect()
-}
-
-#[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0.0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
-        for k in 0..8 {
-            acc[k] += x[k] * y[k];
-        }
-    }
-    acc.iter().sum::<f32>() + tail
-}
-
-/// Time-varying spacing loss as a small bank of fixed filters, crossfaded by the extra
-/// loss rate. Node 0 is the permanent loss of the worn head (a constant spacing), the others
-/// add geometrically spaced extra spacing; a clean tape only ever uses node 0.
-struct SpacingLoss {
-    half: usize,
-    /// Extra `alpha` of each node.
-    nodes: Vec<f64>,
-    taps: Vec<Vec<f32>>,
-}
-
-impl SpacingLoss {
-    fn new(alpha_static: f64, half: usize) -> Self {
-        let mut nodes = vec![0.0];
-        let mut a = ALPHA_FIRST;
-        while a < ALPHA_MAX * ALPHA_RATIO.sqrt() {
-            nodes.push(a);
-            a *= ALPHA_RATIO;
-        }
-        let taps = nodes.iter().map(|e| spacing_taps(alpha_static + e, half)).collect();
-        Self { half, nodes, taps }
-    }
-
-    /// `x` holds `2 * half` past samples followed by the new ones; `out` gets one value per
-    /// new sample, delayed by `half`. `dirt` is `(extra loss rate, covered fraction)` per
-    /// output sample, or `None` when nothing touches this stretch. The head reads the whole
-    /// track width, so the amplitude is the uncovered fraction at the permanent loss plus the
-    /// covered fraction at the extra loss, in the amplitude domain.
-    fn apply(&self, x: &[f32], dirt: Option<(&[f32], &[f32])>, out: &mut [f32]) {
-        let len = 2 * self.half + 1;
-        for (i, o) in out.iter_mut().enumerate() {
-            let win = &x[i..i + len];
-            let clean = dot(&self.taps[0], win);
-            let (e, cover) = dirt.map_or((0.0, 0.0), |(e, c)| (e[i] as f64, c[i]));
-            *o = if e <= 0.0 || cover <= 0.0 {
-                clean
-            } else {
-                let j = match self.nodes.iter().position(|n| *n > e) {
-                    None => self.nodes.len() - 1,
-                    Some(j) => j - 1,
-                };
-                let lossy = if j + 1 >= self.nodes.len() {
-                    dot(&self.taps[j], win)
-                } else {
-                    let w = ((e - self.nodes[j]) / (self.nodes[j + 1] - self.nodes[j])) as f32;
-                    (1.0 - w) * dot(&self.taps[j], win) + w * dot(&self.taps[j + 1], win)
-                };
-                clean + cover * (lossy - clean)
-            };
-        }
-    }
-}
-
 /// Supply hum: the mains fundamental and the full-wave ripple at twice the mains frequency
 /// with its harmonics (more of them for peaky ripple), as sinusoids of absolute time.
 struct Hum {
@@ -391,18 +217,15 @@ impl Hum {
         Self { rate, lines }
     }
 
-    /// Hum for samples `k0 .. k0 + out.len()` (rotating phasors re-anchored on every call).
+    /// Hum for samples `k0 .. k0 + out.len()`. Each sample is taken from its absolute index,
+    /// not by rotating a phasor from the start of the call, so the rounding does not depend on
+    /// where the host splits the stream.
     fn fill(&self, k0: i64, out: &mut [f64]) {
         out.iter_mut().for_each(|v| *v = 0.0);
         for &(f, amp, ph) in &self.lines {
-            let th0 = 2.0 * PI * (f * k0 as f64 / self.rate).fract() + ph;
-            let (mut s, mut c) = th0.sin_cos();
-            let (sd, cd) = (2.0 * PI * f / self.rate).sin_cos();
-            for o in out.iter_mut() {
-                *o += amp * s;
-                let ns = s * cd + c * sd;
-                c = c * cd - s * sd;
-                s = ns;
+            for (i, o) in out.iter_mut().enumerate() {
+                let k = k0 + i as i64;
+                *o += amp * (2.0 * PI * (f * k as f64 / self.rate).fract() + ph).sin();
             }
         }
     }
@@ -431,7 +254,7 @@ struct Chan {
     hist_z: Vec<f32>,
     /// Hi-Fi recorded signal before the variable delay.
     hifi_hist_rec: Vec<f32>,
-    /// Hi-Fi signal before the `FIR_HALF` alignment delay.
+    /// Hi-Fi signal before the alignment delay of the spacing-loss filter's length.
     hifi_hist_z: Vec<f32>,
     /// Last Hi-Fi output sample before a carrier dip (dropout hold).
     hifi_hold: f64,
@@ -441,155 +264,41 @@ struct Chan {
     noise: NoiseGen,
 }
 
-/// Cached Hi-Fi carrier levels and loss state for one field.
-struct FieldEntry {
+/// Hi-Fi carrier levels and loss state of one field, as `HifiFields::compute` returns them.
+pub struct HifiField {
     field: i64,
     levels: [Option<Vec<f32>>; 2],
     lost: bool,
 }
 
-/// The audio path of the deck and tape described by a `Params`.
-pub struct AudioProcessor {
-    a: AudioParams,
+impl HifiField {
+    /// The field these levels belong to.
+    pub fn field(&self) -> i64 {
+        self.field
+    }
+}
+
+/// What the Hi-Fi carrier level of a field depends on: the tape, the tracking, the sample rate
+/// and the channel count, apart from the rest of the processor. A field is a pure function of
+/// its index, so a host can compute fields on another thread ahead of the playhead and hand
+/// them to the processor with `AudioProcessor::offer_field`; the sound is the same as when the
+/// processor computes them itself.
+#[derive(Clone)]
+pub struct HifiFields {
     rate: f64,
     channels: usize,
     seed: u64,
     tracking: TrackingParams,
+    tape: Tape,
     /// Samples per field, the period of the head-switch buzz and the Hi-Fi tracks.
     field_period: f64,
-    mech: Mech,
-    tape: Tape,
-    loss: SpacingLoss,
-    hum: Hum,
-    /// Fields and signals from outside the circuit that reach the audio path.
-    itf: InterferenceParams,
-    chan: Vec<Chan>,
-    hifi_cache: RefCell<VecDeque<FieldEntry>>,
-    /// Tape speed (m/s) and the tape position of programme time zero (um).
-    speed: f64,
-    pos_um: f64,
-    /// Fixed part of the transport delay (samples) and its largest deviation (s).
-    base_delay: usize,
-    max_dev: f64,
-    /// White hiss rms at the equaliser input (this speed).
-    sigma: f64,
-    bias: f64,
-    /// Absolute index expected by the next call (None: fresh).
-    next: Option<i64>,
+    /// Detector threshold `A_th` below which the carrier triggers the dropout hold.
+    threshold: f32,
 }
 
-impl AudioProcessor {
-    /// `channels` interleaved channels at `rate` Hz.
-    pub fn new(p: &Params, rate: f64, channels: usize) -> Self {
-        let a = p.audio.clone();
-        let channels = channels.max(1);
-        let v = p.speed.tape_speed_m_s();
-        let ratio = p.speed.ratio();
-        let corner = a.corner_sp_hz * ratio;
-
-        // Permanent extra spacing: worn head tips and a film on the head (the picture's
-        // `h0_um` above its new value and `extra_spacing_um`, averaged over the two heads)
-        // plus the mean roughness of the oxide.
-        let h_new = HeadParams::default().h0_um;
-        let wear_um = p.heads.iter().map(|h| (h.h0_um - h_new).max(0.0) + h.extra_spacing_um).sum::<f64>() / p.heads.len() as f64;
-        let spacing_um = wear_um + 0.8 * p.tape.rough_um;
-        let loss = SpacingLoss::new(alpha_of(spacing_um, rate, v), FIR_HALF);
-
-        // The playback equaliser boosts the nominal spacing and gap loss up to the corner;
-        // that boost is what raises the hiss entering before it.
-        let x = (PI * a.gap_um * 1e-6 * corner / v).min(2.5);
-        let boost_db = 54.6 * a.nominal_spacing_um * 1e-6 * corner / v - 20.0 * (x.sin() / x).log10();
-        let g = 10f64.powf(boost_db / 20.0).max(1.0);
-        let mid = corner / 2.0;
-        let shelf = Biquad::first_order_pz(2.0 * PI * mid / g.sqrt(), 2.0 * PI * mid * g.sqrt(), rate);
-
-        // Hiss level from the picture's noise parameters.
-        let n = p.heads.len() as f64;
-        let cnr = p.heads.iter().map(|h| h.cnr_db).sum::<f64>() / n;
-        let media = p.heads.iter().map(|h| h.media_am_noise).sum::<f64>() / n;
-        let s_head = a.hiss_head * 10f64.powf((CNR_REF_DB - cnr) / 20.0);
-        let s_tape = a.hiss_tape * media / MEDIA_REF;
-        // The head's output voltage is proportional to the tape speed, the hiss is not.
-        let sigma = (s_head * s_head + s_tape * s_tape).sqrt() / ratio;
-
-        let mut tape_p = p.tape.clone();
-        tape_p.speed = p.speed;
-
-        let max_dev = a.max_delay_ms.max(0.0) * 1e-3;
-        let chan = (0..channels)
-            .map(|c| Chan {
-                alc: Alc::new(&a, rate),
-                hist_rec: vec![],
-                hist_z: vec![],
-                hifi_hist_rec: vec![],
-                hifi_hist_z: vec![],
-                hifi_hold: 0.0,
-                hp: Biquad::highpass(a.low_cut_hz, Q_BUTTER, rate),
-                lp: Biquad::lowpass(corner, Q_BUTTER, rate),
-                shelf,
-                noise: NoiseGen::new(p.seed, STREAM_HISS + c as u64),
-            })
-            .collect();
-        let mut s = Self {
-            rate,
-            channels,
-            seed: p.seed,
-            tracking: p.tracking.clone(),
-            field_period: rate / (2.0 * FRAME_RATE),
-            mech: Mech::new(p.mech.clone(), p.seed),
-            tape: Tape::new(tape_p, p.seed),
-            loss,
-            hum: Hum::new(p, rate),
-            itf: p.interference.clone(),
-            chan,
-            hifi_cache: RefCell::new(VecDeque::with_capacity(HIFI_CACHE_CAP)),
-            speed: v,
-            pos_um: p.tape.position_m * 1e6,
-            base_delay: (max_dev * rate).ceil() as usize + 2,
-            max_dev,
-            sigma,
-            bias: a.bias_coupling * p.record.drive_offset,
-            next: None,
-            a,
-        };
-        s.reset();
-        s
-    }
-
-    /// Samples by which the output lags the input: the fixed transport delay that leaves room
-    /// for the wow and flutter excursions plus the delay of the spacing-loss filter. The first
-    /// `latency()` output samples hold the empty tape; drop them to line the sound up with the
-    /// picture. The other filters add under 0.3 ms of group delay (at EP).
-    pub fn latency(&self) -> usize {
-        if self.a.enabled {
-            self.base_delay + FIR_HALF
-        } else {
-            0
-        }
-    }
-
-    fn reset(&mut self) {
-        let hist_rec = self.base_delay + (self.max_dev * self.rate).ceil() as usize + 4;
-        for c in self.chan.iter_mut() {
-            c.alc.env = 0.0;
-            c.hist_rec = vec![0.0; hist_rec];
-            c.hist_z = vec![0.0; 2 * FIR_HALF];
-            c.hifi_hist_rec = vec![0.0; hist_rec];
-            c.hifi_hist_z = vec![0.0; 2 * FIR_HALF];
-            c.hifi_hold = 0.0;
-            c.hp.reset();
-            c.lp.reset();
-            c.shelf.reset();
-        }
-    }
-
-    /// Detector threshold `A_th` below which the Hi-Fi carrier triggers the dropout hold.
-    fn hifi_threshold(&self) -> f32 {
-        (1.0 - self.a.hifi_tracking_threshold_um / TRACK_PITCH_UM) as f32
-    }
-
+impl HifiFields {
     /// Sample bounds `[k0, k1)` belonging to field `n`.
-    fn field_bounds(&self, n: i64) -> (i64, i64) {
+    pub fn field_bounds(&self, n: i64) -> (i64, i64) {
         let k0 = (n as f64 * self.field_period).ceil() as i64;
         let k1 = ((n + 1) as f64 * self.field_period).ceil() as i64;
         (k0, k1)
@@ -597,7 +306,7 @@ impl AudioProcessor {
 
     /// Field `n` containing absolute sample `k` (`floor(k / P)`), adjusted at boundaries so
     /// `k` always falls inside `field_bounds(n)`.
-    fn field_of_sample(&self, k: i64) -> i64 {
+    pub fn field_of_sample(&self, k: i64) -> i64 {
         let mut n = (k as f64 / self.field_period).floor() as i64;
         while k < (n as f64 * self.field_period).ceil() as i64 {
             n -= 1;
@@ -608,8 +317,22 @@ impl AudioProcessor {
         n
     }
 
-    /// Compute the carrier level(s) and loss flag for field `n`.
-    fn compute_field(&self, n: i64, need_right: bool) -> FieldEntry {
+    /// The fields that processing `frames` frames from absolute sample `start` reads: from the
+    /// start of the switching window of its first field to its last field.
+    pub fn fields_for(&self, start: i64, frames: usize) -> std::ops::RangeInclusive<i64> {
+        let first = self.field_of_sample(start);
+        let last = self.field_of_sample(start + frames.max(1) as i64 - 1);
+        // `chunk` asks `plays_hifi(n - 1)`, which looks back over `HIFI_RECOVER_FIELDS + 1` more fields.
+        first - HIFI_RECOVER_FIELDS - 2..=last
+    }
+
+    /// The carrier level(s) and loss flag of field `n`, for every channel of the processor.
+    pub fn compute(&self, n: i64) -> HifiField {
+        self.compute_for(n, false)
+    }
+
+    /// As `compute`, with the right carrier also for a mono processor when `need_right`.
+    fn compute_for(&self, n: i64, need_right: bool) -> HifiField {
         let (k0, k1) = self.field_bounds(n);
         let nf = (k1 - k0).max(0) as usize;
         let width = self.tape.p.speed.track_pitch_um();
@@ -639,7 +362,7 @@ impl AudioProcessor {
             None
         };
 
-        let a_th = self.hifi_threshold();
+        let a_th = self.threshold;
         let hold_limit = HIFI_HOLD_MAX_S * self.rate;
         let is_lost = |car: &[f32]| -> bool {
             let mut run = 0usize;
@@ -657,12 +380,325 @@ impl AudioProcessor {
         };
         let lost = is_lost(&car_l) || (self.channels >= 2 && car_r.as_deref().is_some_and(is_lost));
 
-        FieldEntry { field: n, levels: [Some(car_l), car_r], lost }
+        HifiField { field: n, levels: [Some(car_l), car_r], lost }
+    }
+}
+
+/// Working buffers of one chunk, sized once so that processing allocates nothing.
+#[derive(Default)]
+struct Scratch {
+    grid: Vec<f64>,
+    delays: Vec<f64>,
+    hum: Vec<f64>,
+    pre_eq: Vec<f64>,
+    post_eq: Vec<f64>,
+    /// Gain of the signal from the tape (a magnet at the heads).
+    gain: Vec<f64>,
+    g_xfade: Vec<f64>,
+    hifi_playing: Vec<bool>,
+    car_l: Vec<f32>,
+    car_r: Vec<f32>,
+    rec: Vec<f32>,
+    z: Vec<f32>,
+    w: Vec<f32>,
+    hiss: Vec<f32>,
+    rec_hifi: Vec<f32>,
+    z_hifi: Vec<f32>,
+    buf_rec: Vec<f32>,
+    buf_rec_hifi: Vec<f32>,
+    buf: Vec<f32>,
+    buf_hifi: Vec<f32>,
+    /// Defects under the audio head and the fields `defect_fields_into` builds from them.
+    defects: Vec<Defect>,
+    cover: Vec<f64>,
+    lift: Vec<f64>,
+    alpha: Vec<f32>,
+    cover32: Vec<f32>,
+    mag: Vec<f32>,
+}
+
+impl Scratch {
+    fn new(hist_rec: usize, half: usize) -> Self {
+        let v32 = |n: usize| Vec::with_capacity(n);
+        let v64 = |n: usize| Vec::with_capacity(n);
+        Self {
+            grid: v64(CHUNK + 3),
+            delays: v64(CHUNK),
+            hum: v64(CHUNK),
+            pre_eq: v64(CHUNK),
+            post_eq: v64(CHUNK),
+            gain: v64(CHUNK),
+            g_xfade: v64(CHUNK),
+            hifi_playing: Vec::with_capacity(CHUNK),
+            car_l: v32(CHUNK),
+            car_r: v32(CHUNK),
+            rec: v32(CHUNK),
+            z: v32(CHUNK),
+            w: v32(CHUNK),
+            hiss: v32(CHUNK),
+            rec_hifi: v32(CHUNK),
+            z_hifi: v32(CHUNK),
+            buf_rec: v32(hist_rec + CHUNK),
+            buf_rec_hifi: v32(hist_rec + CHUNK),
+            buf: v32(2 * half + CHUNK),
+            buf_hifi: v32(2 * half + CHUNK),
+            defects: Vec::with_capacity(DEFECTS_RESERVE),
+            cover: v64(CHUNK),
+            lift: v64(CHUNK),
+            alpha: v32(CHUNK),
+            cover32: v32(CHUNK),
+            mag: v32(CHUNK),
+        }
+    }
+}
+
+/// Empty `v` and fill it with `len` copies of `x` (within its capacity, so without allocating).
+#[inline]
+fn refill<T: Copy>(v: &mut Vec<T>, len: usize, x: T) {
+    v.clear();
+    v.resize(len, x);
+}
+
+/// The audio path of the deck and tape described by a `Params`.
+pub struct AudioProcessor {
+    a: AudioParams,
+    rate: f64,
+    channels: usize,
+    /// The Hi-Fi tracks (and the tape they share with the linear track).
+    fields: HifiFields,
+    mech: Mech,
+    loss: SpacingLoss,
+    hum: Hum,
+    /// Fields and signals from outside the circuit that reach the audio path.
+    itf: InterferenceParams,
+    chan: Vec<Chan>,
+    hifi_cache: RefCell<VecDeque<HifiField>>,
+    /// Largest number of fields the cache holds.
+    cache_cap: usize,
+    scratch: Scratch,
+    /// Tape speed (m/s) and the tape position of programme time zero (um).
+    speed: f64,
+    pos_um: f64,
+    /// Fixed part of the transport delay (samples) and its largest deviation (s).
+    base_delay: usize,
+    max_dev: f64,
+    /// White hiss rms at the equaliser input (this speed and rate) and the Hi-Fi FM noise rms at
+    /// full carrier level (this rate).
+    sigma: f64,
+    hifi_noise: f64,
+    bias: f64,
+    /// Absolute index expected by the next call (None: fresh).
+    next: Option<i64>,
+}
+
+impl AudioProcessor {
+    /// `channels` interleaved channels at `rate` Hz.
+    pub fn new(p: &Params, rate: f64, channels: usize) -> Self {
+        let a = p.audio.clone();
+        let channels = channels.max(1);
+        let v = p.speed.tape_speed_m_s();
+        let ratio = p.speed.ratio();
+        let corner = a.corner_sp_hz * ratio;
+
+        // Permanent extra spacing: worn head tips and a film on the head (the picture's
+        // `h0_um` above its new value and `extra_spacing_um`, averaged over the two heads)
+        // plus the mean roughness of the oxide.
+        let h_new = HeadParams::default().h0_um;
+        let wear_um = p.heads.iter().map(|h| (h.h0_um - h_new).max(0.0) + h.extra_spacing_um).sum::<f64>() / p.heads.len() as f64;
+        let spacing_um = wear_um + 0.8 * p.tape.rough_um;
+        let rate_scale = rate / REF_RATE;
+        let half = ((FIR_HALF as f64 * rate_scale).round() as usize).max(FIR_HALF);
+        let loss = SpacingLoss::new(alpha_of(spacing_um, rate, v), half, rate_scale);
+
+        // The playback equaliser boosts the nominal spacing and gap loss up to the corner;
+        // that boost is what raises the hiss entering before it.
+        let x = (PI * a.gap_um * 1e-6 * corner / v).min(2.5);
+        let boost_db = 54.6 * a.nominal_spacing_um * 1e-6 * corner / v - 20.0 * (x.sin() / x).log10();
+        let g = 10f64.powf(boost_db / 20.0).max(1.0);
+        let mid = corner / 2.0;
+        let shelf = Biquad::first_order_pz(2.0 * PI * mid / g.sqrt(), 2.0 * PI * mid * g.sqrt(), rate);
+
+        // Hiss level from the picture's noise parameters.
+        let n = p.heads.len() as f64;
+        let cnr = p.heads.iter().map(|h| h.cnr_db).sum::<f64>() / n;
+        let media = p.heads.iter().map(|h| h.media_am_noise).sum::<f64>() / n;
+        let s_head = a.hiss_head * 10f64.powf((CNR_REF_DB - cnr) / 20.0);
+        let s_tape = a.hiss_tape * media / MEDIA_REF;
+        // The head's output voltage is proportional to the tape speed, the hiss is not. The levels
+        // are rms at `REF_RATE`; white noise of a fixed density has an rms that grows with the
+        // square root of the rate.
+        let sigma = (s_head * s_head + s_tape * s_tape).sqrt() / ratio * rate_scale.sqrt();
+
+        let mut tape_p = p.tape.clone();
+        tape_p.speed = p.speed;
+
+        let max_dev = a.max_delay_ms.max(0.0) * 1e-3;
+        let base_delay = (max_dev * rate).ceil() as usize + 2;
+        let chan = (0..channels)
+            .map(|c| Chan {
+                alc: Alc::new(a.alc_threshold, a.alc_ratio, a.alc_attack_ms, a.alc_release_ms, rate),
+                hist_rec: vec![],
+                hist_z: vec![],
+                hifi_hist_rec: vec![],
+                hifi_hist_z: vec![],
+                hifi_hold: 0.0,
+                hp: Biquad::highpass(a.low_cut_hz, Q_BUTTER, rate),
+                lp: Biquad::lowpass(corner, Q_BUTTER, rate),
+                shelf,
+                noise: NoiseGen::new(p.seed, STREAM_HISS + c as u64),
+            })
+            .collect();
+        let fields = HifiFields {
+            rate,
+            channels,
+            seed: p.seed,
+            tracking: p.tracking.clone(),
+            tape: Tape::new(tape_p, p.seed),
+            field_period: rate / (2.0 * FRAME_RATE),
+            threshold: (1.0 - a.hifi_tracking_threshold_um / TRACK_PITCH_UM) as f32,
+        };
+        let mut s = Self {
+            rate,
+            channels,
+            fields,
+            mech: Mech::new(p.mech.clone(), p.seed),
+            loss,
+            hum: Hum::new(p, rate),
+            itf: p.interference.clone(),
+            chan,
+            hifi_cache: RefCell::new(VecDeque::with_capacity(HIFI_CACHE_CAP)),
+            cache_cap: HIFI_CACHE_CAP,
+            scratch: Scratch::default(),
+            speed: v,
+            pos_um: p.tape.position_m * 1e6,
+            base_delay,
+            max_dev,
+            sigma,
+            hifi_noise: HIFI_NOISE_RMS * rate_scale.sqrt(),
+            bias: a.bias_coupling * p.record.drive_offset,
+            next: None,
+            a,
+        };
+        s.scratch = Scratch::new(s.hist_rec_len(), s.loss.half);
+        s.reset();
+        s
+    }
+
+    /// Samples by which the output lags the input: the fixed transport delay that leaves room
+    /// for the wow and flutter excursions plus the delay of the spacing-loss filter. The first
+    /// `latency()` output samples hold the empty tape; drop them to line the sound up with the
+    /// picture. The other filters add under 0.3 ms of group delay (at EP).
+    pub fn latency(&self) -> usize {
+        if self.a.enabled {
+            self.base_delay + self.loss.half
+        } else {
+            0
+        }
+    }
+
+    /// Length of the history kept ahead of the variable delay.
+    fn hist_rec_len(&self) -> usize {
+        self.base_delay + (self.max_dev * self.rate).ceil() as usize + 4
+    }
+
+    fn reset(&mut self) {
+        let hist_rec = self.hist_rec_len();
+        let half = self.loss.half;
+        // the buffers keep their size, so a seek allocates nothing after the first reset
+        for c in self.chan.iter_mut() {
+            c.alc.env = 0.0;
+            refill(&mut c.hist_rec, hist_rec, 0.0);
+            refill(&mut c.hist_z, 2 * half, 0.0);
+            refill(&mut c.hifi_hist_rec, hist_rec, 0.0);
+            refill(&mut c.hifi_hist_z, 2 * half, 0.0);
+            c.hifi_hold = 0.0;
+            c.hp.reset();
+            c.lp.reset();
+            c.shelf.reset();
+        }
+    }
+
+    /// Start again from empty tape on the next call, wherever it starts (the cached Hi-Fi
+    /// fields stay: they depend only on the tape).
+    pub fn restart(&mut self) {
+        self.next = None;
+    }
+
+    /// True when this processor plays the Hi-Fi tracks (`audio.hifi`) and so needs their fields.
+    pub fn uses_hifi(&self) -> bool {
+        self.a.enabled && self.a.hifi
+    }
+
+    /// The part of this processor that computes Hi-Fi fields, to run on another thread.
+    pub fn hifi_fields(&self) -> HifiFields {
+        self.fields.clone()
+    }
+
+    /// The fields a call `process(.., start)` of `frames` frames reads: from the start of the
+    /// switching window of its first field to its last field. `None` without Hi-Fi.
+    pub fn fields_touched(&self, start: i64, frames: usize) -> Option<std::ops::RangeInclusive<i64>> {
+        self.uses_hifi().then(|| self.fields.fields_for(start, frames))
+    }
+
+    /// Whether the cache holds field `n` with every carrier this processor reads.
+    pub fn has_field(&self, n: i64) -> bool {
+        let need_right = self.channels >= 2;
+        self.hifi_cache.borrow().iter().any(|e| e.field == n && (!need_right || e.levels[1].is_some()))
+    }
+
+    /// Hold up to `cap` fields (at least the switching window twice over).
+    pub fn set_field_cache_capacity(&mut self, cap: usize) {
+        let cap = cap.max(2 * (HIFI_RECOVER_FIELDS as usize + 2));
+        self.cache_cap = cap;
+        let mut cache = self.hifi_cache.borrow_mut();
+        let extra = cap.saturating_sub(cache.len());
+        cache.reserve(extra);
+    }
+
+    /// Hand the processor a field computed elsewhere (by `hifi_fields().compute(n)`). Returns
+    /// what the cache gives up: the offered field itself when it was already there, or the
+    /// field it evicted to make room, so that the caller can drop it off the audio thread.
+    pub fn offer_field(&self, f: HifiField) -> Option<HifiField> {
+        if self.has_field(f.field) {
+            return Some(f);
+        }
+        self.cache_insert(f).1
+    }
+
+    /// Give up every cached field for which `keep` is false, handing each to `spent` (a host
+    /// that keeps the fields of several places, a loop start and the playhead, says which).
+    pub fn release_fields(&self, keep: impl Fn(i64) -> bool, mut spent: impl FnMut(HifiField)) {
+        let mut cache = self.hifi_cache.borrow_mut();
+        while let Some(i) = cache.iter().position(|e| !keep(e.field)) {
+            if let Some(e) = cache.remove(i) {
+                spent(e);
+            }
+        }
+    }
+
+    /// Put `e` in the cache in place of any entry for the same field. When the cache is full
+    /// the entry farthest from the samples being processed makes room. Returns the index of
+    /// `e` and the entry evicted for it.
+    fn cache_insert(&self, e: HifiField) -> (usize, Option<HifiField>) {
+        let mut cache = self.hifi_cache.borrow_mut();
+        let mut evicted = None;
+        if let Some(pos) = cache.iter().position(|x| x.field == e.field) {
+            evicted = cache.remove(pos);
+        }
+        if cache.len() >= self.cache_cap {
+            let centre = self.next.map_or(e.field, |k| self.fields.field_of_sample(k));
+            let far = cache.iter().enumerate().max_by_key(|(_, x)| (x.field - centre).abs()).map(|(i, _)| i);
+            if let Some(i) = far {
+                evicted = cache.remove(i);
+            }
+        }
+        cache.push_back(e);
+        (cache.len() - 1, evicted)
     }
 
     /// Read a cached field entry, computing it on miss (or when the right channel is requested
     /// for a mono-cached entry). `f` must not touch `self.hifi_cache`.
-    fn with_field<R>(&self, n: i64, need_right: bool, f: impl FnOnce(&FieldEntry) -> R) -> R {
+    fn with_field<R>(&self, n: i64, need_right: bool, f: impl FnOnce(&HifiField) -> R) -> R {
         {
             let cache = self.hifi_cache.borrow();
             if let Some(e) = cache.iter().find(|e| e.field == n) {
@@ -671,16 +707,8 @@ impl AudioProcessor {
                 }
             }
         }
-        let entry = self.compute_field(n, need_right);
-        let mut cache = self.hifi_cache.borrow_mut();
-        if let Some(pos) = cache.iter().position(|e| e.field == n) {
-            cache.remove(pos);
-        }
-        if cache.len() >= HIFI_CACHE_CAP {
-            cache.pop_front();
-        }
-        cache.push_back(entry);
-        f(cache.back().unwrap())
+        let (i, _) = self.cache_insert(self.fields.compute_for(n, need_right));
+        f(&self.hifi_cache.borrow()[i])
     }
 
     fn field_lost(&self, n: i64) -> bool {
@@ -718,12 +746,23 @@ impl AudioProcessor {
     /// `start` reproduces the same tape. Calling `process` again continues the stream.
     /// Returns the same number of samples, delayed by `latency()`.
     pub fn process(&mut self, interleaved: &[f32], start: i64) -> Vec<f32> {
+        let mut out = vec![0.0f32; interleaved.len()];
+        self.process_into(interleaved, start, &mut out);
+        out
+    }
+
+    /// As `process`, into `out` (the same length as `interleaved`). Allocates nothing once the
+    /// Hi-Fi fields it reads are in the cache (see `offer_field`) and the tape under the
+    /// linear head has no more defects than the processor has met before.
+    pub fn process_into(&mut self, interleaved: &[f32], start: i64, out: &mut [f32]) {
+        assert_eq!(out.len(), interleaved.len(), "output and input lengths differ");
         if !self.a.enabled {
-            return interleaved.to_vec();
+            out.copy_from_slice(interleaved);
+            return;
         }
         let ch = self.channels;
         let frames = interleaved.len() / ch;
-        let mut out = vec![0.0f32; interleaved.len()];
+        out[frames * ch..].iter_mut().for_each(|v| *v = 0.0);
         if self.next != Some(start) {
             self.reset();
         }
@@ -734,56 +773,56 @@ impl AudioProcessor {
             done += len;
         }
         self.next = Some(start + frames as i64);
-        out
     }
 
     /// Delay of the transport in samples for samples `n0 .. n0 + len`: the base delay plus
     /// `wow_gain * wow + flutter_gain * flutter`, evaluated on a grid anchored at absolute
     /// sample zero and interpolated linearly.
-    fn transport_delay(&self, n0: i64, len: usize) -> Vec<f64> {
+    fn transport_delay(&self, n0: i64, len: usize, grid: &mut Vec<f64>, out: &mut Vec<f64>) {
         if self.a.wow_gain == 0.0 && self.a.flutter_gain == 0.0 {
-            return vec![self.base_delay as f64; len];
+            refill(out, len, self.base_delay as f64);
+            return;
         }
         let step = self.a.transport_step.max(1) as i64;
         let (g0, g1) = (n0.div_euclid(step), (n0 + len as i64 - 1).div_euclid(step) + 1);
-        let grid: Vec<f64> = (g0..=g1)
-            .map(|g| {
-                let t = (g * step) as f64 / self.rate;
-                self.a.wow_gain * self.mech.wow(t) + self.a.flutter_gain * self.mech.flutter(t)
-            })
-            .collect();
-        (0..len as i64)
-            .map(|i| {
-                let k = n0 + i;
-                let (g, f) = (k.div_euclid(step), k.rem_euclid(step) as f64 / step as f64);
-                let j = (g - g0) as usize;
-                let d = (grid[j] * (1.0 - f) + grid[j + 1] * f).clamp(-self.max_dev, self.max_dev);
-                self.base_delay as f64 + d * self.rate
-            })
-            .collect()
+        grid.clear();
+        grid.extend((g0..=g1).map(|g| {
+            let t = (g * step) as f64 / self.rate;
+            self.a.wow_gain * self.mech.wow(t) + self.a.flutter_gain * self.mech.flutter(t)
+        }));
+        out.clear();
+        out.extend((0..len as i64).map(|i| {
+            let k = n0 + i;
+            let (g, f) = (k.div_euclid(step), k.rem_euclid(step) as f64 / step as f64);
+            let j = (g - g0) as usize;
+            let d = (grid[j] * (1.0 - f) + grid[j + 1] * f).clamp(-self.max_dev, self.max_dev);
+            self.base_delay as f64 + d * self.rate
+        }));
     }
 
     /// Extra loss rate (`alpha`), covered fraction of the track and level factor along the
     /// track of channel `c` for samples `k0 .. k0 + len`, from the defects of the tape under
-    /// the head. `None` when nothing touches this stretch. A defect is a disc of radius `r`
-    /// on the tape; at each instant its lateral chord overlaps the track's band by some
-    /// fraction of the band width (as `Tape::paint` does with the head width). Debris lifts
-    /// the tape by `strength` um with the envelope `(1 - x^2)^2` along the footprint, but only
-    /// over that covered fraction; a void removes the covered fraction of the level. Where
-    /// several defects overlap, the lift is the coverage-weighted mean.
-    fn defect_fields(&self, c: usize, k0: i64, len: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        if self.tape.p.defects_per_mm2 <= 0.0 {
-            return None;
+    /// the head, into `s.alpha`, `s.cover32` and `s.mag`. False (and the fields untouched) when
+    /// nothing touches this stretch. A defect is a disc of radius `r` on the tape; at each
+    /// instant its lateral chord overlaps the track's band by some fraction of the band width
+    /// (as `Tape::paint` does with the head width). Debris lifts the tape by `strength` um with
+    /// the envelope `(1 - x^2)^2` along the footprint, but only over that covered fraction; a
+    /// void removes the covered fraction of the level. Where several defects overlap, the lift
+    /// is the coverage-weighted mean.
+    fn defect_fields_into(&self, c: usize, k0: i64, len: usize, s: &mut Scratch) -> bool {
+        let tape = &self.fields.tape;
+        if tape.p.defects_per_mm2 <= 0.0 {
+            return false;
         }
         let (v0, v1) = track_band(c, self.channels);
         let (centre, half) = ((v0 + v1) / 2.0, (v1 - v0) / 2.0);
-        let r_max = self.tape.p.r_max_um;
+        let r_max = tape.p.r_max_um;
         let um_per_sample = self.speed * 1e6 / self.rate;
         let u_at = |k: i64| self.pos_um + k as f64 * um_per_sample;
-        let defects = self.tape.defects_in_band(u_at(k0) - r_max, u_at(k0 + len as i64) + r_max, v0 - r_max, v1 + r_max);
+        tape.defects_in_band_into(u_at(k0) - r_max, u_at(k0 + len as i64) + r_max, v0 - r_max, v1 + r_max, &mut s.defects);
         // (covered fraction, coverage-weighted lift in um, level factor)
-        let mut fields: Option<(Vec<f64>, Vec<f64>, Vec<f32>)> = None;
-        for d in defects {
+        let mut touched = false;
+        for d in s.defects.iter() {
             let rho = d.v - centre;
             if rho.abs() >= d.r + half {
                 continue;
@@ -791,7 +830,12 @@ impl AudioProcessor {
             let ka = (((d.u - d.r - self.pos_um) / um_per_sample).ceil() as i64).max(k0);
             let kb = (((d.u + d.r - self.pos_um) / um_per_sample).floor() as i64).min(k0 + len as i64 - 1);
             for k in ka..=kb {
-                let (cover, lift, mag) = fields.get_or_insert_with(|| (vec![0.0; len], vec![0.0; len], vec![1.0; len]));
+                if !touched {
+                    refill(&mut s.cover, len, 0.0);
+                    refill(&mut s.lift, len, 0.0);
+                    refill(&mut s.mag, len, 1.0);
+                    touched = true;
+                }
                 let i = (k - k0) as usize;
                 let ds = u_at(k) - d.u;
                 let hc = (d.r * d.r - ds * ds).max(0.0).sqrt();
@@ -799,59 +843,77 @@ impl AudioProcessor {
                 match d.kind {
                     Kind::Debris => {
                         let x = ds / d.r;
-                        cover[i] += frac;
-                        lift[i] += frac * d.strength * (1.0 - x * x).powi(2);
+                        s.cover[i] += frac;
+                        s.lift[i] += frac * d.strength * (1.0 - x * x).powi(2);
                     }
-                    Kind::Void => mag[i] *= (1.0 - d.strength * frac.min(1.0)) as f32,
+                    Kind::Void => s.mag[i] *= (1.0 - d.strength * frac.min(1.0)) as f32,
                 }
             }
         }
-        fields.map(|(cover, lift, mag)| {
-            let alpha = lift.iter().zip(&cover).map(|(l, c)| if *c > 0.0 { alpha_of(l / c, self.rate, self.speed) as f32 } else { 0.0 }).collect();
-            (alpha, cover.iter().map(|c| c.min(1.0) as f32).collect(), mag)
-        })
+        if touched {
+            s.alpha.clear();
+            s.alpha.extend(s.lift.iter().zip(&s.cover).map(|(l, c)| if *c > 0.0 { alpha_of(l / c, self.rate, self.speed) as f32 } else { 0.0 }));
+            s.cover32.clear();
+            s.cover32.extend(s.cover.iter().map(|c| c.min(1.0) as f32));
+        }
+        touched
+    }
+
+    /// `defect_fields_into` as owned vectors.
+    #[cfg(test)]
+    fn defect_fields(&self, c: usize, k0: i64, len: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let mut s = Scratch::default();
+        self.defect_fields_into(c, k0, len, &mut s).then(|| (s.alpha, s.cover32, s.mag))
     }
 
     fn chunk(&mut self, x: &[f32], n0: i64, out: &mut [f32]) {
         let ch = self.channels;
         let len = out.len() / ch;
-        let delays = self.transport_delay(n0, len);
-        let mut hum = vec![0.0f64; len];
-        self.hum.fill(n0, &mut hum);
-        // The outside world, once per block and the same for every channel: what enters at the
-        // head and is shaped by the equaliser like the hiss, what enters after the filters like
-        // the hum, and how much a magnet at the heads weakens the signal from the tape (that
-        // changes on the time scale of the approach, seconds: one value per block).
-        let mut pre_eq = vec![0.0f64; len];
-        let mut post_eq = vec![0.0f64; len];
-        let mut tape_gain = 1.0f64;
+        let mut s = std::mem::take(&mut self.scratch);
+        self.transport_delay(n0, len, &mut s.grid, &mut s.delays);
+        refill(&mut s.hum, len, 0.0);
+        self.hum.fill(n0, &mut s.hum);
+        // The outside world, the same for every channel: what enters at the head and is shaped
+        // by the equaliser like the hiss, what enters after the filters like the hum, and how
+        // much a magnet at the heads weakens the signal from the tape. The gain is constant
+        // once the magnet has arrived; during its approach it is taken at every sample, so it
+        // does not depend on where the stream is split.
+        refill(&mut s.pre_eq, len, 0.0);
+        refill(&mut s.post_eq, len, 0.0);
+        refill(&mut s.gain, len, 1.0);
         if self.itf.audio_on() {
-            audio_add(&self.itf, n0, self.rate, &mut pre_eq, &mut post_eq);
-            tape_gain = audio_gain(&self.itf, (n0 + (len / 2) as i64) as f64 / self.rate);
+            audio_add(&self.itf, n0, self.rate, &mut s.pre_eq, &mut s.post_eq);
+            if self.itf.head_magnet_on() {
+                let t0 = n0 as f64 / self.rate;
+                if self.itf.approach_s <= 0.0 || t0 >= self.itf.approach_s {
+                    refill(&mut s.gain, len, audio_gain(&self.itf, t0));
+                } else {
+                    for (i, g) in s.gain.iter_mut().enumerate() {
+                        *g = audio_gain(&self.itf, (n0 + i as i64) as f64 / self.rate);
+                    }
+                }
+            }
         }
         let hifi = self.a.hifi;
-        let a_th = self.hifi_threshold();
-        let mut g_xfade = Vec::new();
-        let mut hifi_playing = Vec::new();
-        let mut car_l = Vec::new();
-        let mut car_r = Vec::new();
+        let a_th = self.fields.threshold;
         if hifi {
-            g_xfade.resize(len, 0.0f64);
-            hifi_playing.resize(len, false);
-            car_l.resize(len, 1.0f32);
+            refill(&mut s.g_xfade, len, 0.0);
+            refill(&mut s.hifi_playing, len, false);
+            refill(&mut s.car_l, len, 1.0);
             if ch >= 2 {
-                car_r.resize(len, 1.0f32);
+                refill(&mut s.car_r, len, 1.0);
             }
             let xfade_samples = HIFI_XFADE_S * self.rate;
             let mut pos = 0;
             while pos < len {
                 let k = n0 + pos as i64;
-                let n = self.field_of_sample(k);
+                let n = self.fields.field_of_sample(k);
                 let cur = self.plays_hifi(n);
                 let prev = self.plays_hifi(n - 1);
-                let (k0, k1) = self.field_bounds(n);
+                let (k0, k1) = self.fields.field_bounds(n);
                 let take = ((k1 - k) as usize).min(len - pos);
                 let j0 = (k - k0) as usize;
+                let (car_l, car_r) = (&mut s.car_l, &mut s.car_r);
                 self.with_field(n, ch >= 2, |e| {
                     let l = e.levels[0].as_ref().unwrap();
                     car_l[pos..pos + take].copy_from_slice(&l[j0..j0 + take]);
@@ -862,8 +924,8 @@ impl AudioProcessor {
                 });
                 for m in 0..take {
                     let km = k + m as i64;
-                    hifi_playing[pos + m] = cur;
-                    g_xfade[pos + m] = if cur == prev {
+                    s.hifi_playing[pos + m] = cur;
+                    s.g_xfade[pos + m] = if cur == prev {
                         if cur { 1.0 } else { 0.0 }
                     } else {
                         let ramp = ((km - k0) as f64 / xfade_samples).clamp(0.0, 1.0);
@@ -875,93 +937,96 @@ impl AudioProcessor {
         }
         let mut chans = std::mem::take(&mut self.chan);
         let (drive, bias) = (self.a.sat_drive.max(1e-3), self.bias);
-        let mut rec = vec![0.0f32; len];
-        let mut z = vec![0.0f32; len];
-        let mut w = vec![0.0f32; len];
-        let mut hiss = vec![0.0f32; len];
-        let mut rec_hifi = if hifi { vec![0.0f32; len] } else { Vec::new() };
-        let mut z_hifi = if hifi { vec![0.0f32; len] } else { Vec::new() };
+        refill(&mut s.rec, len, 0.0);
+        refill(&mut s.z, len, 0.0);
+        refill(&mut s.w, len, 0.0);
+        refill(&mut s.hiss, len, 0.0);
+        if hifi {
+            refill(&mut s.rec_hifi, len, 0.0);
+            refill(&mut s.z_hifi, len, 0.0);
+        }
         for (c, st) in chans.iter_mut().enumerate() {
             // 1. record: level control and tape saturation for the linear track; the Hi-Fi
             //    carrier is frequency modulated and recorded at constant amplitude
             for i in 0..len {
                 let v = x[i * ch + c];
                 let v = if v.is_finite() { v as f64 } else { 0.0 };
-                rec[i] = saturate(st.alc.tick(v), drive, bias) as f32;
+                s.rec[i] = saturate(st.alc.tick(v), drive, bias) as f32;
                 if hifi {
-                    rec_hifi[i] = v as f32;
+                    s.rec_hifi[i] = v as f32;
                 }
             }
             // 2. the capstan's speed error: a variable delay, shared by all channels
             let h = st.hist_rec.len();
-            let mut buf_rec = Vec::with_capacity(h + len);
-            buf_rec.extend_from_slice(&st.hist_rec);
-            buf_rec.extend_from_slice(&rec);
+            s.buf_rec.clear();
+            s.buf_rec.extend_from_slice(&st.hist_rec);
+            s.buf_rec.extend_from_slice(&s.rec);
             for i in 0..len {
-                z[i] = read_delayed(&buf_rec, h + i, delays[i]);
+                s.z[i] = read_delayed(&s.buf_rec, h + i, s.delays[i]);
             }
-            st.hist_rec.copy_from_slice(&buf_rec[len..]);
+            st.hist_rec.copy_from_slice(&s.buf_rec[len..]);
 
             if hifi {
-                let mut buf_rec_hifi = Vec::with_capacity(h + len);
-                buf_rec_hifi.extend_from_slice(&st.hifi_hist_rec);
-                buf_rec_hifi.extend_from_slice(&rec_hifi);
+                s.buf_rec_hifi.clear();
+                s.buf_rec_hifi.extend_from_slice(&st.hifi_hist_rec);
+                s.buf_rec_hifi.extend_from_slice(&s.rec_hifi);
                 for i in 0..len {
-                    let d_dev = delays[i] - self.base_delay as f64;
+                    let d_dev = s.delays[i] - self.base_delay as f64;
                     let d = self.base_delay as f64 + d_dev * HIFI_DELAY_SHARE;
-                    z_hifi[i] = read_delayed(&buf_rec_hifi, h + i, d);
+                    s.z_hifi[i] = read_delayed(&s.buf_rec_hifi, h + i, d);
                 }
-                st.hifi_hist_rec.copy_from_slice(&buf_rec_hifi[len..]);
+                st.hifi_hist_rec.copy_from_slice(&s.buf_rec_hifi[len..]);
             }
 
-            // 3. spacing loss and dropouts, centred on the sample `FIR_HALF` back. The Hi-Fi
+            // 3. spacing loss and dropouts, centred on the sample `half` back. The Hi-Fi
             //    carriers are on the helical tracks, so the audio band's defects and the audio
             //    head's spacing do not touch them; they only keep the same delay.
-            let mut buf = Vec::with_capacity(2 * FIR_HALF + len);
-            buf.extend_from_slice(&st.hist_z);
-            buf.extend_from_slice(&z);
-            let fields = self.defect_fields(c, n0 - FIR_HALF as i64, len);
-            self.loss.apply(&buf, fields.as_ref().map(|f| (&f.0[..], &f.1[..])), &mut w);
-            if let Some((_, _, mag)) = &fields {
-                w.iter_mut().zip(mag).for_each(|(a, m)| *a *= m);
+            s.buf.clear();
+            s.buf.extend_from_slice(&st.hist_z);
+            s.buf.extend_from_slice(&s.z);
+            let half = self.loss.half;
+            let dirty = self.defect_fields_into(c, n0 - half as i64, len, &mut s);
+            let dirt = if dirty { Some((&s.alpha[..], &s.cover32[..])) } else { None };
+            self.loss.apply(&s.buf, dirt, &mut s.w);
+            if dirty {
+                s.w.iter_mut().zip(&s.mag).for_each(|(a, m)| *a *= m);
             }
-            let keep = buf.len() - 2 * FIR_HALF;
-            st.hist_z.copy_from_slice(&buf[keep..]);
+            let keep = s.buf.len() - 2 * half;
+            st.hist_z.copy_from_slice(&s.buf[keep..]);
 
-            let mut buf_hifi = Vec::new();
             if hifi {
-                buf_hifi.reserve_exact(2 * FIR_HALF + len);
-                buf_hifi.extend_from_slice(&st.hifi_hist_z);
-                buf_hifi.extend_from_slice(&z_hifi);
-                st.hifi_hist_z.copy_from_slice(&buf_hifi[keep..]);
+                s.buf_hifi.clear();
+                s.buf_hifi.extend_from_slice(&st.hifi_hist_z);
+                s.buf_hifi.extend_from_slice(&s.z_hifi);
+                st.hifi_hist_z.copy_from_slice(&s.buf_hifi[keep..]);
             }
 
             // 4. head response and playback equaliser; the hiss and the pick-up at the head enter
             //    before the equaliser, the hum and what enters after the filters follow it
-            st.noise.fill(n0, &mut hiss);
+            st.noise.fill(n0, &mut s.hiss);
             if hifi {
-                let car = if c % 2 == 0 { &car_l } else { &car_r };
+                let car = if c % 2 == 0 { &s.car_l } else { &s.car_r };
                 // The audio head and its preamplifier are not in the Hi-Fi path: no `pre_eq`.
                 for i in 0..len {
-                    let s = st.hp.tick(w[i] as f64 * tape_gain) + st.shelf.tick(hiss[i] as f64 * self.sigma + pre_eq[i]);
-                    let y_lin = (st.lp.tick(s) + hum[i] + post_eq[i]).clamp(-1.0, 1.0);
+                    let sv = st.hp.tick(s.w[i] as f64 * s.gain[i]) + st.shelf.tick(s.hiss[i] as f64 * self.sigma + s.pre_eq[i]);
+                    let y_lin = (st.lp.tick(sv) + s.hum[i] + s.post_eq[i]).clamp(-1.0, 1.0);
 
                     let k = n0 + i as i64;
-                    let phase = (k as f64).rem_euclid(self.field_period);
+                    let phase = (k as f64).rem_euclid(self.fields.field_period);
                     let buzz = (-(phase / (HEAD_SWITCH_DECAY_S * self.rate))).exp() * self.a.head_switch_buzz;
                     let a = car[i];
-                    let hifi_hiss = hiss[i] as f64 * HIFI_NOISE_RMS / (a.max(a_th)) as f64;
-                    let field_plays_hifi = hifi_playing[i];
+                    let hifi_hiss = s.hiss[i] as f64 * self.hifi_noise / (a.max(a_th)) as f64;
+                    let field_plays_hifi = s.hifi_playing[i];
                     let y_hifi = if a < a_th && field_plays_hifi {
                         st.hifi_hold
                     } else {
-                        let sig = buf_hifi[FIR_HALF + i] as f64 * tape_gain;
-                        let y = (sig + hifi_hiss + hum[i] * HIFI_HUM_SHARE + post_eq[i] + buzz).clamp(-1.0, 1.0);
+                        let sig = s.buf_hifi[half + i] as f64 * s.gain[i];
+                        let y = (sig + hifi_hiss + s.hum[i] * HIFI_HUM_SHARE + s.post_eq[i] + buzz).clamp(-1.0, 1.0);
                         st.hifi_hold = y;
                         y
                     };
 
-                    let g = g_xfade[i];
+                    let g = s.g_xfade[i];
                     let y = if g == 1.0 {
                         y_hifi
                     } else if g == 0.0 {
@@ -973,13 +1038,14 @@ impl AudioProcessor {
                 }
             } else {
                 for i in 0..len {
-                    let s = st.hp.tick(w[i] as f64 * tape_gain) + st.shelf.tick(hiss[i] as f64 * self.sigma + pre_eq[i]);
-                    let y = st.lp.tick(s) + hum[i] + post_eq[i];
+                    let sv = st.hp.tick(s.w[i] as f64 * s.gain[i]) + st.shelf.tick(s.hiss[i] as f64 * self.sigma + s.pre_eq[i]);
+                    let y = st.lp.tick(sv) + s.hum[i] + s.post_eq[i];
                     out[i * ch + c] = y.clamp(-1.0, 1.0) as f32;
                 }
             }
         }
         self.chan = chans;
+        self.scratch = s;
     }
 }
 
@@ -987,6 +1053,7 @@ impl AudioProcessor {
 mod tests {
     use super::*;
     use super::super::condition::Condition;
+    use crate::tape_audio::{dot, spacing_taps};
 
     fn params(preset: &str, seed: u64) -> Params {
         Condition::preset(preset).unwrap().to_params(seed)
@@ -1045,7 +1112,7 @@ mod tests {
     #[test]
     fn the_loss_bank_is_exact_without_dirt_and_a_blend_with_it() {
         let alpha0 = 0.05;
-        let bank = SpacingLoss::new(alpha0, FIR_HALF);
+        let bank = SpacingLoss::new(alpha0, FIR_HALF, 1.0);
         let x: Vec<f32> = (0..300).map(|n| ((n * 37 % 11) as f32 - 5.0) * 0.1).collect();
         let len = x.len() - 2 * FIR_HALF;
         let (mut clean, mut zero) = (vec![0.0; len], vec![0.0; len]);
@@ -1100,7 +1167,7 @@ mod tests {
     #[test]
     fn the_level_control_passes_small_signals_untouched() {
         let a = AudioParams::default();
-        let mut alc = Alc::new(&a, 48_000.0);
+        let mut alc = Alc::new(a.alc_threshold, a.alc_ratio, a.alc_attack_ms, a.alc_release_ms, 48_000.0);
         for n in 0..1000 {
             let x = 0.4 * (n as f64 * 0.1).sin();
             assert_eq!(alc.tick(x), x);

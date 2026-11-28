@@ -40,7 +40,8 @@ One processor per `Params`, `channels` interleaved channels at `rate` Hz. For ea
    Wear and dirt, which the equaliser does not know about, lower the response below it through step 3.
 5. **Hiss** is white noise added *before* the equaliser, so the equaliser's boost shapes it (a gentle
    rise to the corner, then the low-pass) and a slower tape, whose head voltage is proportional to
-   the speed, hisses more: `sigma = sqrt(s_head^2 + s_tape^2) / speed_ratio`, with
+   the speed, hisses more: `sigma = sqrt(s_head^2 + s_tape^2) / speed_ratio` (at 48 kHz; see
+   "Sample rate"), with
    `s_head = hiss_head * 10^((40 - cnr_db) / 20)` and `s_tape = hiss_tape * media_am_noise / 0.02`
    (mean over the two heads). Both are the picture's noise figures, which `condition.rs` already
    derives from the deck's age and the tape's age, storage and quality. `hiss_head` and `hiss_tape`
@@ -55,14 +56,42 @@ One processor per `Params`, `channels` interleaved channels at `rate` Hz. For ea
 
 Everything random or time-dependent is a pure function of the absolute sample index: noise is drawn
 per block of 1024 samples from `Rng::new(seed, stream + channel, block)`, hum, transport and defects
-are functions of time. Any split of the input gives the same output and a processor started at
+are functions of time. The hum's sinusoids are taken at each sample from its absolute index (not by
+rotating a phasor from the start of a call), and the gain of a magnet on its way in is taken at
+every sample, so any split of the input gives the same output bit for bit
+(`tests/audio_stream.rs` checks blocks of 1, 64, 333 and 4096 samples). A processor started at
 `start` reproduces the same tape once its filters have settled (the level control only acts above
 0.5, so it carries no history in normal programme).
 
-The output is delayed by `latency()` samples (1.5 ms of room for the wow excursion plus the 24-sample
-half length of the loss filter: 98 samples at 48 kHz); the equaliser adds under 0.3 ms. The first
-`latency()` output samples are the empty tape. `AudioParams.enabled = false` returns the input
-unchanged.
+The output is delayed by `latency()` samples (1.5 ms of room for the wow excursion plus the half
+length of the loss filter, 24 samples at 48 kHz: 98 samples at 48 kHz); the equaliser adds under
+0.3 ms. The first `latency()` output samples are the empty tape. `AudioParams.enabled = false`
+returns the input unchanged.
+
+## Sample rate
+
+The levels and the loss bank are set at 48 kHz and keep their physical meaning at any rate. The hiss
+is white noise of a fixed spectral density: its rms per sample grows with the square root of the
+rate (`sigma` and the Hi-Fi FM noise both). The spacing loss is `exp(-alpha |w|)` with `alpha`
+proportional to the rate, so the bank's nodes scale with the rate (they cover the same spacings,
+up to about 4.9 um of lift at SP) and the filter's half length grows with it (24 samples at
+48 kHz, 48 at 96 kHz, 96 at 192 kHz: the same 0.5 ms), so the latency is the same time at every
+rate. At 48 kHz nothing changes. `tests/audio_stream.rs` compares 44.1, 96 and 192 kHz with
+48 kHz: the hiss in two bands within 0.3 dB, and the dulling of a tone by the dropouts of a dirty
+EP tape within 1 dB in every 20 ms window.
+
+## Streaming in a host
+
+`process_into(input, start, output)` writes into a caller's buffer and allocates nothing once the
+working buffers have met the densest stretch of defects (they start with room for 64). A Hi-Fi
+field needs the tape's roughness walk along its whole track, about 1 ms of work; a host that runs
+on an audio thread computes fields elsewhere: `hifi_fields()` is a `Send` copy of what they depend
+on, `HifiFields::compute(n)` gives field `n`, `offer_field` hands it to the processor and
+`release_fields` lets it give up the ones the host no longer needs (both return what they give up,
+so the host can drop it on its own thread). `fields_touched(start, frames)` names the fields a
+call reads, and `set_field_cache_capacity` sizes the cache. Fields computed elsewhere give the same
+output bit for bit. `restart()` makes the next call start from empty tape. A seek resets the
+buffers in place, without allocating. [Tayp](https://github.com/allthemalware/tayp), a CLAP plugin in its own repository, is built on these. The pieces that do not depend on the raster (the level control, saturation, the variable delay, the noise and the spacing-loss bank) are in `tape_audio.rs`, which Tayp's cassette and reel decks use too.
 
 ## Parameters
 
@@ -110,5 +139,6 @@ While Hi-Fi plays, there is no level control or tape saturation; the path takes 
 ## Limits
 
 Defects in the tape's video area (creases, edge curl) do not reach the audio band. Dropouts on the wide mono track are shallow: a disc of at most 800 um across covers at
-most 0.8 of the 1000 um band, so the highs fall by about 4 dB at best. The loss filter is a 49-tap approximation of the exponential: within about 1.5 dB for lifts up to 1.4 um at SP, understating the low-frequency loss of deeper ones. The SMPS ripple (38 kHz) is
-above the audio band and is not coupled.
+most 0.8 of the 1000 um band, so the highs fall by about 4 dB at best. The loss filter is a 49-tap approximation of the exponential (at 48 kHz; the same length in time at other rates): within about 1.5 dB for lifts up to 1.4 um at SP, understating the low-frequency loss of deeper ones. The SMPS ripple (38 kHz) is
+above the audio band and is not coupled. The Hi-Fi path has no output filter (a deck's is about 20 kHz), so at sample rates above
+48 kHz it passes the input and the FM noise up to the Nyquist frequency.

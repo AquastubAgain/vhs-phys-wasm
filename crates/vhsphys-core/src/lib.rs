@@ -27,6 +27,7 @@ pub mod rf_rate;
 pub mod rng;
 pub mod spectral;
 pub mod standard;
+pub mod tape_audio;
 pub mod tube;
 
 // What joins decks of either engine. These modules name both engines (`crate::ntsc`,

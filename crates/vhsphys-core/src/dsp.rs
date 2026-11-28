@@ -26,6 +26,14 @@ impl Biquad {
         Self::from_coeffs(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     }
 
+    /// The same section with its gain multiplied by `g`.
+    pub fn scaled(mut self, g: f64) -> Self {
+        self.b0 *= g;
+        self.b1 *= g;
+        self.b2 *= g;
+        self
+    }
+
     pub fn from_coeffs(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
         Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, z1: 0.0, z2: 0.0 }
     }
