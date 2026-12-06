@@ -1,0 +1,5 @@
+# The Windows build links the C runtime statically: vhsphys.exe then runs on a PC without the
+# Visual C++ Redistributable. (The window's bundle carries its own copy in _internal, which only
+# the window puts on the PATH; vhsphys.exe started on its own would not find it.)
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
