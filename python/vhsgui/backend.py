@@ -145,6 +145,16 @@ def bundle_dirs() -> list[Path]:
     return directories
 
 
+def spawn_options() -> dict[str, Any]:
+    """What every tool the window starts is started with. The packaged Windows app has no console,
+    so Windows would give each console program it starts (vhsphys, ffmpeg, ffprobe) a console
+    window of its own; closing one would kill the render. The programs' own children share the
+    hidden console."""
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
 def _run_tool(args: Sequence[str]) -> str:
     """Run a short command and return its stdout; failures become a GuiError."""
     try:
@@ -155,6 +165,7 @@ def _run_tool(args: Sequence[str]) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=TOOL_TIMEOUT_S,
+            **spawn_options(),
         )
     except FileNotFoundError:
         raise GuiError(f"{args[0]} not found") from None
@@ -766,7 +777,7 @@ class Job:
     def start(self) -> Job:
         if self._proc is not None:
             raise GuiError("The process was already started")
-        options: dict[str, Any] = {}
+        options = spawn_options()
         if os.name == "posix":
             options["start_new_session"] = True  # own process group, so cancel reaches the children
         try:

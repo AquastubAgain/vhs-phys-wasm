@@ -17,6 +17,14 @@ MISSING_BINARY = "vhsphys not found. Build it with: cargo build --release"
 MISSING_FFMPEG = "ffmpeg not found. Install it with your package manager, for example: apt install ffmpeg"
 MISSING_BUNDLED_FFMPEG = MISSING_FFMPEG + ", or place it beside the app"
 MISSING_FFPROBE = "ffprobe not found. It comes with ffmpeg: install it with your package manager"
+WINDOWS_FFMPEG_HINT = (
+    "Run the vhs-phys installer again and leave \"Download ffmpeg and ffprobe\" ticked, "
+    "or put ffmpeg.exe and ffprobe.exe in the folder of vhs-phys.exe."
+)
+MISSING_WINDOWS_FFMPEG = "ffmpeg not found. " + WINDOWS_FFMPEG_HINT
+MISSING_WINDOWS_FFPROBE = "ffprobe not found. " + WINDOWS_FFMPEG_HINT
+DIALOG_TITLE = "vhs-phys"
+PLATFORM = sys.platform  # read at each call, so a test can stand in another system
 
 
 HELP_DESCRIPTION = """\
@@ -65,6 +73,30 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
     return args
 
 
+def has_no_console() -> bool:
+    """Whether this is the packaged Windows or macOS app, built without a console: nobody sees its stderr."""
+    from vhsgui import backend
+
+    return bool(backend.bundle_dirs()) and PLATFORM in ("win32", "darwin")
+
+
+def show_dialog(message: str) -> None:
+    """Show a failure in a message box and wait until it is closed."""
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    if QApplication.instance() is None:
+        _app = QApplication(sys.argv[:1])  # kept alive while the box is open
+    QMessageBox.critical(None, DIALOG_TITLE, message)
+
+
+def report(message: str, *, screenshot: bool = False) -> None:
+    """Say why the window cannot open: on stderr and, where the app has no console, in a message box.
+    A screenshot run and an offscreen display get no box, so nothing waits for a click."""
+    print(message, file=sys.stderr)  # with no stderr at all, print writes nothing
+    if has_no_console() and not screenshot and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        show_dialog(message)
+
+
 def add_bundle_to_path() -> None:
     """Make bundled tools available to the window and its child processes."""
     from vhsgui import backend
@@ -91,7 +123,7 @@ def _run_window(args: argparse.Namespace, binary: str, ffmpeg: str, ffprobe: str
     try:
         window = MainWindow(binary, ffmpeg=ffmpeg, ffprobe=ffprobe)
     except GuiError as err:
-        print(str(err), file=sys.stderr)
+        report(str(err), screenshot=bool(args.screenshot))
         return EXIT_FAILURE
     if args.input:
         window.open_input(args.input)
@@ -146,22 +178,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     from vhsgui import backend
     from vhsgui.model import GuiError
 
+    screenshot = bool(args.screenshot)
+    windows = PLATFORM == "win32"
     try:
         binary = backend.find_binary(args.binary)
     except GuiError as err:
-        print(str(err), file=sys.stderr)
+        report(str(err), screenshot=screenshot)
         return EXIT_MISSING_TOOL
     if binary is None:
-        print(MISSING_BINARY, file=sys.stderr)
+        report(MISSING_BINARY, screenshot=screenshot)
         return EXIT_MISSING_TOOL
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
-        message = MISSING_BUNDLED_FFMPEG if backend.bundle_dirs() else MISSING_FFMPEG
-        print(message, file=sys.stderr)
+        if windows:
+            message = MISSING_WINDOWS_FFMPEG
+        else:
+            message = MISSING_BUNDLED_FFMPEG if backend.bundle_dirs() else MISSING_FFMPEG
+        report(message, screenshot=screenshot)
         return EXIT_MISSING_TOOL
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
-        print(MISSING_FFPROBE, file=sys.stderr)
+        report(MISSING_WINDOWS_FFPROBE if windows else MISSING_FFPROBE, screenshot=screenshot)
         return EXIT_MISSING_TOOL
     return _run_window(args, str(binary), ffmpeg, ffprobe)
 

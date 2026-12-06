@@ -4,11 +4,14 @@
 In a packaged app the window finds the `vhsphys` binary that ships with it, beside its own
 executable or in the bundle's internal folder, after an explicit `--binary` and `$VHSPHYS_BIN`
 and before a source checkout's `target/` and the PATH. It also puts its own folders at the front
-of the PATH, so an ffmpeg placed beside the app is found by the window and by `vhsphys`.
+of the PATH, so an ffmpeg placed beside the app is found by the window and by `vhsphys`. The Windows
+and macOS apps have no console: they show a missing tool in a message box, and on Windows the tools
+they start open no console window.
 """
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -100,3 +103,52 @@ def test_the_path_is_left_alone_outside_a_packaged_app(monkeypatch):
     monkeypatch.setenv("PATH", "/usr/bin")
     entry.add_bundle_to_path()
     assert os.environ["PATH"] == "/usr/bin"
+
+
+# The Windows and macOS apps are built without a console, so a failure printed on stderr is never
+# seen: the window would just not open. They say it in a message box instead.
+
+
+@pytest.fixture
+def no_console_app(frozen_app, monkeypatch):
+    """The packaged Windows app with its binary but no ffmpeg; the message boxes it shows are collected."""
+    _fake_exe(frozen_app / ("vhsphys" + EXE_SUFFIX))
+    monkeypatch.setattr(entry, "PLATFORM", "win32")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    shown: list[str] = []
+    monkeypatch.setattr(entry, "show_dialog", shown.append)
+    return shown
+
+
+def test_a_packaged_windows_app_says_in_a_box_that_ffmpeg_is_missing(no_console_app):
+    assert entry.main([]) == entry.EXIT_MISSING_TOOL
+    assert no_console_app == [entry.MISSING_WINDOWS_FFMPEG]
+    assert "installer" in entry.MISSING_WINDOWS_FFMPEG and "ffprobe.exe" in entry.MISSING_WINDOWS_FFMPEG
+
+
+def test_a_packaged_windows_app_says_in_a_box_that_ffprobe_is_missing(no_console_app, frozen_app):
+    _fake_exe(frozen_app / ("ffmpeg" + EXE_SUFFIX))
+    assert entry.main([]) == entry.EXIT_MISSING_TOOL
+    assert no_console_app == [entry.MISSING_WINDOWS_FFPROBE]
+
+
+def test_a_screenshot_or_an_offscreen_display_gets_no_box(no_console_app, tmp_path, monkeypatch):
+    assert entry.main(["--screenshot", str(tmp_path / "shot.png")]) == entry.EXIT_MISSING_TOOL
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    assert entry.main([]) == entry.EXIT_MISSING_TOOL
+    assert no_console_app == []
+
+
+def test_an_app_with_a_console_only_prints(no_console_app, monkeypatch, capsys):
+    monkeypatch.setattr(entry, "PLATFORM", "linux")
+    assert entry.main([]) == entry.EXIT_MISSING_TOOL
+    assert no_console_app == []
+    assert entry.MISSING_BUNDLED_FFMPEG in capsys.readouterr().err
+
+
+def test_the_tools_start_without_a_console_window_on_windows(monkeypatch):
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert backend.spawn_options() == {"creationflags": subprocess.CREATE_NO_WINDOW}
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert backend.spawn_options() == {}
