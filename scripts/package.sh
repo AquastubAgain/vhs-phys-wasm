@@ -79,7 +79,7 @@ cp LICENSE "$package/LICENSE"
 cat > "$package/README.txt" <<'EOF'
 vhs-phys desktop window: vhs-phys (VHS-Phys.app on macOS).
 Command line tool: vhsphys.
-ffmpeg and ffprobe must be on PATH or placed beside the app.
+ffmpeg and ffprobe must be on PATH or placed beside the app (on Windows a GPL build, such as gyan.dev's, which has libx264).
 Project: https://github.com/allthemalware/vhs-phys
 EOF
 

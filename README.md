@@ -17,7 +17,9 @@ Left to right, top to bottom: source, pristine, good, worn, bad, ruined.
 
 ## Download
 
-Get the archive for your system from the [Releases page](https://github.com/allthemalware/vhs-phys/releases), unpack it, and run `vhs-phys` (or `VHS-Phys.app` on macOS). The command line tool `vhsphys` is in the same folder. Install ffmpeg, or place it in that folder. The macOS app is unsigned; right-click it and choose Open the first time. Windows may show a SmartScreen prompt.
+On Windows, run the installer (`vhs-phys-…-windows-x86_64-setup.exe`) from the [Releases page](https://github.com/allthemalware/vhs-phys/releases). It installs for your user only, needs no administrator rights, and downloads ffmpeg and ffprobe into the app's folder (about 35 MB). vhs-phys is then in the Start menu, and the command line tool `vhsphys.exe` is in the same folder. If you have ffmpeg already, untick the download task and keep ffmpeg on your PATH. The installer is unsigned, so Windows may show a SmartScreen prompt: choose More info, then Run anyway.
+
+On Linux and macOS, or to use the portable Windows zip, get the archive for your system from the same page, unpack all of it, and run `vhs-phys` (or `VHS-Phys.app` on macOS). The command line tool `vhsphys` is in the same folder. Install ffmpeg, or place ffmpeg and ffprobe in that folder. On Windows use a GPL build such as gyan.dev's: vhs-phys writes video with the libx264 encoder, which LGPL builds leave out. The macOS app is unsigned; right-click it and choose Open the first time.
 
 This is the standalone prototype. The Rust core (`vhsphys-core`) is written so it
 can be wrapped as a plugin later (see `docs/PLUGIN.md`).
@@ -535,6 +537,8 @@ scripts/interference.sh  regenerate the interference images
 scripts/camera.sh     regenerate the camera feature images
 scripts/screenshots.sh  regenerate the pictures of the window and of the camera and circuit pages
 scripts/package.sh    build the packaged app into dist/ (scripts/smoke_bundle.sh checks the archive)
+scripts/windows_installer.sh  build the Windows installer from it with Inno Setup (packaging/windows/vhs-phys.iss;
+                      scripts/smoke_installer.sh installs, uses and uninstalls it)
 ```
 
 ## License
