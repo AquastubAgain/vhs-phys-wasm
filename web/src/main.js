@@ -1,5 +1,7 @@
 import { FFmpeg } from "@ffmpeg/ffmpeg";
-import { fetchFile, toBlobURL } from "@ffmpeg/util";
+import { fetchFile } from "@ffmpeg/util";
+import coreURL from "@ffmpeg/core?url";
+import wasmURL from "@ffmpeg/core/wasm?url";
 import init,{configure,finish,frame_height,frame_width,process_ready,push_frame,reset} from "../pkg/vhsphys_wasm.js";
 import "./style.css";
 const $=id=>document.getElementById(id), input=$("source-file"),run=$("run"),preview=$("preview"),ffmpeg=new FFmpeg();
@@ -23,7 +25,7 @@ async function renderSchematic(){
 }
 async function loadRuntime(){
  if(!wasmReady){await init();wasmReady=true}
- if(!loaded){const base="https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";await ffmpeg.load({coreURL:await toBlobURL(base+"/ffmpeg-core.js","text/javascript"),wasmURL:await toBlobURL(base+"/ffmpeg-core.wasm","application/wasm")});loaded=true}
+ if(!loaded){await ffmpeg.load({coreURL,wasmURL});loaded=true}
 }
 input.addEventListener("change",()=>{selected=input.files?.[0]||null;$("file-name").textContent=selected?selected.name+" · "+(selected.size/1048576).toFixed(1)+" MB":"Choose a video file";run.disabled=!selected||busy});
 async function runTape(){
