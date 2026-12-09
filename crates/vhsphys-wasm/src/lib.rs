@@ -5,8 +5,6 @@ use wasm_bindgen::prelude::*;
 thread_local!{static SESSION:RefCell<Option<Session>>=const{RefCell::new(None)};}
 static PANIC_HOOK:Once=Once::new();
 #[wasm_bindgen(start)]pub fn start(){PANIC_HOOK.call_once(console_error_panic_hook::set_once);}
-/// Initialise the browser worker pool (requires COOP/COEP headers).
-#[wasm_bindgen]pub async fn init_thread_pool(threads:usize)->Result<(),JsValue>{wasm_bindgen_rayon::init_thread_pool(threads.max(1)).await.map(|_|()).map_err(|e|JsValue::from_str(&format!("WASM worker pool: {e:?}")))}
 #[wasm_bindgen]pub fn frame_width()->usize{ACTIVE_W}
 #[wasm_bindgen]pub fn frame_height()->usize{ACTIVE_H}
 #[wasm_bindgen]pub fn configure(config_toml:&str,seed:u32)->Result<(),JsValue>{let mut p=if config_toml.trim().is_empty(){Params::default()}else{vhsphys_core::ntsc::config::build(None,config_toml,seed as u64).map_err(|e|JsValue::from_str(&e))?};p.seed=seed as u64;SESSION.with(|s|*s.borrow_mut()=Some(Session::new(p)));Ok(())}
