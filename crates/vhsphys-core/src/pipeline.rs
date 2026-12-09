@@ -30,7 +30,9 @@ use super::tracking::{lateral_weights, TrackingParams, NEIGHBOURS};
 use super::video::{encode_frame, weave_fields, Baseband, Frame};
 use crate::rf_rate::RfRate;
 use crate::standard::TvStandard;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::Scope;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
@@ -55,6 +57,7 @@ struct GraphTask<'a> {
 }
 
 /// Schedule a ready stage immediately so workers never wait at a stage boundary.
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_ready<'scope>(scope: &Scope<'scope>, tasks: &'scope [GraphTask<'scope>], id: usize) {
     scope.spawn(move |scope| {
         (tasks[id].work)();
@@ -667,16 +670,25 @@ impl Session {
     /// Used by intermediate stages in `Chain` (multi-generation dubbing) and by `process`.
     fn encode_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending_inputs);
-        self.frames.extend(
-            pending
-                .into_par_iter()
-                .map(|input| match input {
-                    PendingInput::Picture(frame) => encode_frame(&frame),
-                    PendingInput::Signal(signal) => signal,
-                })
-                .map(Arc::new)
-                .collect::<Vec<_>>(),
-        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let encoded = pending
+            .into_par_iter()
+            .map(|input| match input {
+                PendingInput::Picture(frame) => encode_frame(&frame),
+                PendingInput::Signal(signal) => signal,
+            })
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+        #[cfg(target_arch = "wasm32")]
+        let encoded = pending
+            .into_iter()
+            .map(|input| match input {
+                PendingInput::Picture(frame) => encode_frame(&frame),
+                PendingInput::Signal(signal) => signal,
+            })
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+        self.frames.extend(encoded);
     }
 
     /// Run every needed stage in one graph so a worker can move directly to the next ready stage.
@@ -866,6 +878,10 @@ impl Session {
             })
             .collect();
         // RF waits for every recorded neighbour so it sees the same tracks as the former full pass.
+        // Native builds schedule ready nodes on Rayon workers. WebAssembly uses the same
+        // dependency graph with a deterministic single-threaded ready queue, so it needs
+        // neither shared WebAssembly memory nor cross-origin isolation headers.
+        #[cfg(not(target_arch = "wasm32"))]
         rayon::scope(|scope| {
             for (id, task) in tasks.iter().enumerate() {
                 if task.remaining.load(Ordering::Acquire) == 0 {
@@ -873,6 +889,24 @@ impl Session {
                 }
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut ready: VecDeque<usize> = tasks
+                .iter()
+                .enumerate()
+                .filter_map(|(id, task)| {
+                    (task.remaining.load(Ordering::Acquire) == 0).then_some(id)
+                })
+                .collect();
+            while let Some(id) = ready.pop_front() {
+                (tasks[id].work)();
+                for &dependent in &tasks[id].dependants {
+                    if tasks[dependent].remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        ready.push_back(dependent);
+                    }
+                }
+            }
+        }
         drop(tasks);
         self.trans
             .extend(tslots.into_iter().map(|(n, slot)| (n, take_slot(slot))));
