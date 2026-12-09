@@ -1,6 +1,6 @@
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { fetchFile, toBlobURL } from "@ffmpeg/util";
-import init,{configure,finish,frame_height,frame_width,init_thread_pool,process_ready,push_frame,reset} from "../pkg/vhsphys_wasm.js";
+import init,{configure,finish,frame_height,frame_width,process_ready,push_frame,reset} from "../pkg/vhsphys_wasm.js";
 import "./style.css";
 const $=id=>document.getElementById(id), input=$("source-file"),run=$("run"),preview=$("preview"),ffmpeg=new FFmpeg();
 let loaded=false,busy=false,selected=null,wasmReady=false;
@@ -22,7 +22,7 @@ async function renderSchematic(){
  draw();new ResizeObserver(draw).observe(canvas.parentElement);
 }
 async function loadRuntime(){
- if(!wasmReady){if(!crossOriginIsolated)throw Error("Page is not cross-origin isolated. Use the provided Vite server (COOP/COEP headers required).");await init();await init_thread_pool(Math.max(1,Math.min(4,navigator.hardwareConcurrency||2)));wasmReady=true}
+ if(!wasmReady){await init();wasmReady=true}
  if(!loaded){const base="https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";await ffmpeg.load({coreURL:await toBlobURL(base+"/ffmpeg-core.js","text/javascript"),wasmURL:await toBlobURL(base+"/ffmpeg-core.wasm","application/wasm")});loaded=true}
 }
 input.addEventListener("change",()=>{selected=input.files?.[0]||null;$("file-name").textContent=selected?selected.name+" · "+(selected.size/1048576).toFixed(1)+" MB":"Choose a video file";run.disabled=!selected||busy});
@@ -48,4 +48,4 @@ async function runTape(){
  finally{busy=false;run.disabled=!selected;try{reset()}catch{}}
 }
 run.addEventListener("click",runTape);
-if(!crossOriginIsolated)progress(0,"Start with npm run dev; COOP/COEP headers are required");
+progress(0,"Ready · single-threaded browser mode");
