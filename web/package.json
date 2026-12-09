@@ -3,16 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview --host 0.0.0.0"
-  },
-  "dependencies": {
-    "@ffmpeg/ffmpeg": "^0.12.15",
-    "@ffmpeg/util": "^0.12.2"
-  },
-  "devDependencies": {
-    "vite": "^6.1.0"
-  }
+  "scripts": {"dev":"vite","build:wasm":"wasm-pack build ../crates/vhsphys-wasm --target web --release --out-dir ../../web/pkg","build":"npm run build:wasm && vite build","preview":"vite preview"},
+  "dependencies":{"@ffmpeg/ffmpeg":"0.12.10","@ffmpeg/util":"0.12.1"},
+  "devDependencies":{"vite":"6.1.0"}
 }
