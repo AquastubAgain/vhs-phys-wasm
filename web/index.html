@@ -1,13 +1,13 @@
 <!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#07100c" />
-    <title>VHS PHYS — Browser Deck</title>
-  </head>
-  <body>
-    <div id="app"></div>
-    <script type="module" src="/src/main.js"></script>
-  </body>
-</html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/><meta name="theme-color" content="#07110c"/><title>VHS PHYS // browser deck</title></head>
+<body><main class="bench">
+<header class="topbar"><div class="brand"><span class="led"></span><span>VHS PHYS</span><small>LAB / 01</small></div><div class="top-meta">BROWSER DECK <span>•</span> LOCAL PROCESSING</div></header>
+<section class="hero"><div><p class="eyebrow">PHYSICAL VIDEO TRANSFER SYSTEM</p><h1>ANALOG <em>DECAY.</em><br/>DIGITAL PRECISION.</h1><p class="intro">Run the VHS tape, head and deck simulation locally in your browser. Media decoding and encoding are handled by FFmpeg.wasm; the signal path runs in Rust/WebAssembly.</p></div>
+<div class="status-panel"><div class="status-line"><span>DECK STATUS</span><b id="deck-status">STANDBY</b></div><div class="status-line"><span>ENGINE</span><b>WASM / NTSC</b></div><div class="status-line"><span>VIDEO BUS</span><b>RGB24 · 754×480</b></div><div class="status-line"><span>EXECUTION</span><b>ON DEVICE</b></div></div></section>
+<section class="console"><div class="section-head"><span>01 / INPUT &amp; TRANSPORT</span><span class="rule"></span><span>MEDIA BAY</span></div>
+<div class="transport"><label class="file-pick" for="source-file"><span class="pick-icon">＋</span><span><b>LOAD SOURCE TAPE</b><small id="file-name">Choose a video file (MP4, MOV, WebM…)</small></span></label><input id="source-file" type="file" accept="video/*,.mkv,.avi"/>
+<div class="settings"><label>SEED<input id="seed" type="number" value="1" min="0" max="4294967295"/></label><label>MAX DURATION<select id="duration"><option value="10">10 seconds</option><option value="20" selected>20 seconds</option><option value="30">30 seconds</option></select></label></div><button id="run" class="run" disabled><span>▶</span> RUN TAPE</button></div>
+<div class="meter"><div id="progress-fill"></div></div><div class="meter-label"><span id="progress-label">WAITING FOR SOURCE</span><span id="progress-value">0%</span></div><p class="note">Browser memory is limited. This first build processes clips up to 30 seconds, converts them to NTSC 754×480, and keeps the original audio track.</p></section>
+<section class="schematic"><div class="section-head"><span>02 / SIGNAL PATH</span><span class="rule"></span><span>LIVE ROUTING</span></div><div class="path"><div class="node"><small>INPUT</small><b>FFMPEG</b><span>DECODE / RGB24</span></div><i>→</i><div class="node active"><small>RECORD / TAPE / PLAYBACK</small><b>VHS PHYS</b><span>RUST · WASM</span></div><i>→</i><div class="node"><small>OUTPUT</small><b>FFMPEG</b><span>H.264 / AUDIO COPY</span></div></div>
+<div class="screen-wrap"><div class="screen-label"><span>OUTPUT MONITOR</span><span id="preview-state">NO SIGNAL</span></div><video id="preview" controls playsinline></video></div></section>
+<footer><span>VHS PHYS / OPEN SOURCE SIGNAL SIMULATION</span><span>NO UPLOADS · LOCAL BROWSER EXECUTION</span></footer></main><script type="module" src="/src/main.js"></script></body></html>
