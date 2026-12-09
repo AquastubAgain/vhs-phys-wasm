@@ -1,0 +1,44 @@
+name: Browser WASM build
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - "crates/vhsphys-core/**"
+      - "crates/vhsphys-wasm/**"
+      - "web/**"
+      - ".github/workflows/browser-wasm.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - "crates/vhsphys-core/**"
+      - "crates/vhsphys-wasm/**"
+      - "web/**"
+      - ".github/workflows/browser-wasm.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly-2025-11-15
+        with:
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --locked
+      - name: Install browser dependencies
+        run: npm install --prefix web
+      - name: Build WASM and browser app
+        run: npm run build --prefix web
