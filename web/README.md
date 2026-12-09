@@ -17,11 +17,11 @@ npm run build --prefix web
 npm run dev --prefix web
 ```
 
-Vite serves the app with the cross-origin isolation headers required by
-`wasm-bindgen-rayon` (COOP: same-origin and COEP: require-corp). Deployments
-must set the same headers. The app uses FFmpeg.wasm in the browser; it does not
-upload the selected video. FFmpeg core is loaded from the public unpkg CDN on
-first use.
+The WebAssembly engine uses a single-threaded scheduler in browsers, so it
+needs no `SharedArrayBuffer`, COOP/COEP headers or special server configuration.
+The app and the single-threaded FFmpeg.wasm core are bundled into the static site;
+there is no runtime CDN dependency. Video decoding, processing and encoding all
+happen locally in the browser; the selected video is never uploaded.
 
 The first interface targets the NTSC engine and normalizes video to RGB24 at
 754x480. Audio is copied through the FFmpeg encode stage. The first cut is
