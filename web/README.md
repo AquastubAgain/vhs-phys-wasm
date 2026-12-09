@@ -4,7 +4,7 @@ This is a browser-only front end for the existing VHS physical simulation.
 
 ## Requirements
 
-- Rust stable with the `wasm32-unknown-unknown` target
+- Pinned Rust nightly (`nightly-2025-11-15`) with `rust-src` and `wasm32-unknown-unknown`
 - `wasm-pack`
 - Node.js 20+
 
