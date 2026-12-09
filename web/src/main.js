@@ -8,7 +8,7 @@ renderSchematic().catch(console.error);
 function status(s){$("deck-status").textContent=s}
 function progress(p,label){$("progress-fill").style.width=Math.max(0,Math.min(100,p))+"%";$("progress-value").textContent=Math.round(p)+"%";$("progress-label").textContent=label.toUpperCase()}
 async function renderSchematic(){
- const [layout,glyphData]=await Promise.all([fetch("/schematic/layout.json").then(r=>r.json()),fetch("/schematic/glyphs.json").then(r=>r.json())]);
+ const [layout,glyphData]=await Promise.all([fetch(import.meta.env.BASE_URL+"schematic/layout.json").then(r=>r.json()),fetch(import.meta.env.BASE_URL+"schematic/glyphs.json").then(r=>r.json())]);
  const canvas=$("deck-schematic"),ctx=canvas.getContext("2d"),W=layout.canvas.w,H=layout.canvas.h,t=layout.theme;
  function draw(){
   const scale=Math.min(canvas.clientWidth/W,1),dpr=window.devicePixelRatio||1;
