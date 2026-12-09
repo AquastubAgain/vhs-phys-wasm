@@ -2,5 +2,6 @@ import { defineConfig } from "vite";
 export default defineConfig({
   server:{headers:{"Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp"}},
   preview:{headers:{"Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp"}},
-  optimizeDeps:{exclude:["@ffmpeg/ffmpeg","@ffmpeg/util"]}
+  optimizeDeps:{exclude:["@ffmpeg/ffmpeg","@ffmpeg/util"]},
+  worker:{format:"es"}
 });
