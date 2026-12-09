@@ -1,15 +1,13 @@
 [package]
-name = "vhsphys-wasm"
-version = "0.1.0"
-edition = "2021"
-publish = false
-
+name="vhsphys-wasm"
+version="0.1.0"
+edition="2021"
+publish=false
 [lib]
-crate-type = ["cdylib", "rlib"]
-
+crate-type=["cdylib","rlib"]
 [dependencies]
-vhsphys-core = { path = "../vhsphys-core" }
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-wasm-bindgen-rayon = "1.3"
-js-sys = "0.3"
+vhsphys-core={path="../vhsphys-core"}
+wasm-bindgen="0.2"
+wasm-bindgen-rayon="1.3"
+js-sys="0.3"
+console_error_panic_hook="0.1"
